@@ -139,6 +139,13 @@ class ItalianValidationConfig:
     invalid_prediction_penalty: float = 1.0e6
     depth_bands_m: tuple[float, ...] = CANONICAL_BANDS_M
 
+    def __post_init__(self) -> None:
+        """Validate batching and conditioning-support thresholds."""
+        if self.batch_size < 1:
+            raise ValueError("Italian validation batch_size must be positive.")
+        if self.min_input_profiles < 0:
+            raise ValueError("Italian min_input_profiles must be nonnegative.")
+
     @classmethod
     def from_mapping(cls, config: Mapping[str, Any]) -> "ItalianValidationConfig":
         """Build settings from ``training.training.italian_validation``."""

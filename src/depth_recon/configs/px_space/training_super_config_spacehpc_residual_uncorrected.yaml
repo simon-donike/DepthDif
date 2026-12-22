@@ -47,7 +47,7 @@ data:  # dataset, split, and loader inputs
       eo_source: ostia  # scenario-derived EO raster group: ostia or sss
       eo_var_name: analysed_sst  # scenario-derived EO raster variable
     selection:  # row filtering by split
-      require_argo_for_train: true  # retain observed EN4 conditioning support
+      require_argo_for_train: false  # GLORYS-target training does not require ARGO
       require_argo_for_val: true  # keep val rows with ARGO
       require_argo_for_all: false  # allow no-ARGO inference rows
       filter_bad_argo_quality: true  # match the selected QC residual run
@@ -368,7 +368,7 @@ training:  # optimizer, trainer, and logging
     en4_archive_holdout:  # archive-screened EN4 cohort independent of GLORYS
       enabled: true  # enabled by default for training and checkpoint validation
       candidate_profiles_path: instructions/en4_no_spatiotemporal_candidate_profiles.parquet
-      sample_count: 32  # bounded validation patches
+      sample_count: null  # evaluate every eligible held-out profile (no patch cap)
       batch_size: 4  # inference patches per batch
       seed: 7  # fixed held-out cohort
       holdout_fraction: 0.2  # location-level conditioning holdout
@@ -419,7 +419,7 @@ training:  # optimizer, trainer, and logging
     project: DepthDif_Simon  # W&B project
     entity: esa-phi-lab  # W&B entity
     run_name: uncorrected_residual_t_scratch_global48_spacehpc
-    run_id: null  # preserve this experiment's W&B identity
+    run_id: null  # create a new W&B identity unless overridden
     resume: allow  # W&B history resume; model weights still start from scratch
     group: null  # optional W&B run group
     job_type: null  # optional W&B job classification

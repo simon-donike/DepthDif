@@ -47,7 +47,7 @@ data:  # dataset, split, and loader inputs
       eo_source: ostia  # scenario-derived EO raster group: ostia or sss
       eo_var_name: analysed_sst  # scenario-derived EO raster variable
     selection:  # row filtering by split
-      require_argo_for_train: true  # retain observed EN4 conditioning support
+      require_argo_for_train: false  # GLORYS-target training does not require ARGO
       require_argo_for_val: true  # keep val rows with ARGO
       require_argo_for_all: false  # allow no-ARGO inference rows
       filter_bad_argo_quality: true  # match the selected QC residual run
@@ -347,7 +347,7 @@ training:  # optimizer, trainer, and logging
       batch_size: 2
       seed: 20261103
       ddpm_steps: 1000
-      min_input_profiles: 1
+      min_input_profiles: 0
       buffer_cells: 1
       max_time_delta_days: 3.5
       max_vertical_gap_m: 100.0
@@ -372,7 +372,7 @@ training:  # optimizer, trainer, and logging
       batch_size: 4  # inference patches per batch
       seed: 7  # fixed held-out cohort
       holdout_fraction: 0.2  # location-level conditioning holdout
-      min_input_profiles: 8  # retain sufficient conditioning locations
+      min_input_profiles: 0  # retain sufficient conditioning locations
       max_profiles_to_plot: 4  # W&B profile examples
     hard_region_eval:  # fixed difficult-area prediction-versus-GLORYS monitor
       enabled: true  # run as part of each Lightning validation epoch
@@ -419,7 +419,7 @@ training:  # optimizer, trainer, and logging
     project: DepthDif_Simon  # W&B project
     entity: esa-phi-lab  # W&B entity
     run_name: corrected_residual_t_scratch_global48_spacehpc
-    run_id: null  # preserve this experiment's W&B identity
+    run_id: null  # create a new W&B identity unless overridden
     resume: allow  # W&B history resume; model weights still start from scratch
     group: null  # optional W&B run group
     job_type: null  # optional W&B job classification

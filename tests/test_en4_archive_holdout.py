@@ -202,9 +202,36 @@ class TestEN4ArchiveHoldout(unittest.TestCase):
             output_dir=root,
             sample_count=kwargs.pop("sample_count", 5),
             batch_size=2,
-            min_input_profiles=8,
+            min_input_profiles=kwargs.pop("min_input_profiles", 8),
             **kwargs,
         )
+
+    @staticmethod
+    def _single_observed_location_dataset(*, has_target: bool = True):
+        """Build one patch whose only observed cell is optionally a target."""
+        dataset = _Dataset()
+        dataset._rows = dataset._rows.iloc[[0]].reset_index(drop=True)
+        dataset.samples = [dataset.samples[0]]
+        date = int(dataset._rows.iloc[0].date)
+        for suffix in ("", "_salinity"):
+            mask = dataset.samples[0][f"x{suffix}_valid_mask"]
+            mask.zero_()
+            if has_target:
+                mask[:, 1, 1] = True
+            dataset.samples[0][f"x{suffix}_valid_mask_1d"] = (
+                mask.bool().any(dim=0, keepdim=True)
+            )
+        dataset.candidates = dataset.candidates.loc[
+            dataset.candidates.date.eq(date)
+            & dataset.candidates.grid_row.eq(1)
+            & dataset.candidates.grid_col.eq(1)
+        ].reset_index(drop=True)
+        dataset.candidates.attrs.update(
+            audit_status_filter=AUDIT_STATUS,
+            validation_year=2016,
+            quality_filter_enabled=True,
+        )
+        return dataset
 
     def test_selection_is_seeded_annual_bounded_and_masks_copies_only(self):
         """All colocated observations disappear in every overlapping selected patch."""
@@ -266,6 +293,37 @@ class TestEN4ArchiveHoldout(unittest.TestCase):
                 callback.selection["selected_patch_count"],
                 len(callback.patch_indices),
             )
+
+    def test_zero_input_minimum_keeps_patch_with_target_and_no_inputs(self):
+        """Zero conditioning inputs are allowed when a held-out target remains."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dataset = self._single_observed_location_dataset(has_target=True)
+            callback = self._callback(
+                Path(tmp),
+                dataset,
+                sample_count=None,
+                min_input_profiles=0,
+            )
+            callback._select_patches(("temperature",))
+
+            self.assertEqual(len(callback.patch_indices), 1)
+            self.assertGreater(len(callback.assignments), 0)
+            self.assertEqual(callback.selection["retained_input_locations_min"], 0)
+            masked = callback._masked_sample(callback.patch_indices[0])
+            self.assertFalse(masked["x_valid_mask"].any())
+
+    def test_zero_input_minimum_still_requires_an_eligible_target(self):
+        """A patch with no observed target location is not selected at minimum zero."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dataset = self._single_observed_location_dataset(has_target=False)
+            callback = self._callback(
+                Path(tmp),
+                dataset,
+                sample_count=None,
+                min_input_profiles=0,
+            )
+            with self.assertRaisesRegex(ValueError, "eligible target profile"):
+                callback._select_patches(("temperature",))
 
     def test_existing_manifest_cannot_be_silently_replaced(self):
         """Resume preserves the exact cohort and rejects changed provenance."""

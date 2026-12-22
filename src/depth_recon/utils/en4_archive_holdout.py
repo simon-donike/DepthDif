@@ -59,12 +59,14 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
         super().__init__()
         if (
             (sample_count is not None and sample_count < 1)
-            or min(batch_size, min_input_profiles) < 1
+            or batch_size < 1
+            or min_input_profiles < 0
             or seed < 0
         ):
             raise ValueError(
-                "Holdout sample_count (when set), batch_size and min_input_profiles "
-                "must be positive; seed must be nonnegative."
+                "Holdout sample_count (when set) and batch_size must be positive; "
+                "min_input_profiles must be nonnegative and seed must be "
+                "nonnegative."
             )
         if not 0 < holdout_fraction < 1 or max_profiles_to_plot < 0:
             raise ValueError(
@@ -176,6 +178,20 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                             len(locations), size=count, replace=False
                         )
                     }
+                    target_assignments = [
+                        item
+                        for item in covered.to_dict(orient="records")
+                        if (
+                            date,
+                            int(item["grid_row"]),
+                            int(item["grid_col"]),
+                        )
+                        in new_holdouts
+                    ]
+                    # A zero input minimum is valid, but every evaluated patch
+                    # must still contribute at least one held-out target profile.
+                    if not target_assignments:
+                        continue
                     proposed = self.holdouts | new_holdouts
                     if any(
                         len(support - proposed) < self.min_input_profiles
@@ -185,20 +201,15 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                     self.patch_indices.append(int(index))
                     observed_by_patch[index] = observed
                     self.holdouts = proposed
-                    for item in covered.to_dict(orient="records"):
-                        if (
-                            date,
-                            int(item["grid_row"]),
-                            int(item["grid_col"]),
-                        ) in new_holdouts:
-                            assignments.append(
-                                {
-                                    **item,
-                                    "patch_index": int(index),
-                                    "local_row": int(item["grid_row"]) - y0,
-                                    "local_col": int(item["grid_col"]) - x0,
-                                }
-                            )
+                    assignments.extend(
+                        {
+                            **item,
+                            "patch_index": int(index),
+                            "local_row": int(item["grid_row"]) - y0,
+                            "local_col": int(item["grid_col"]) - x0,
+                        }
+                        for item in target_assignments
+                    )
                     break
                 else:
                     dates.remove(date)
@@ -209,7 +220,8 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                     break
         if not assignments:
             raise ValueError(
-                "No archive-holdout patches retain the configured minimum input locations."
+                "No archive-holdout patches retain an eligible target profile and "
+                "the configured minimum input locations."
             )
         self.assignments = pd.DataFrame.from_records(assignments)
         indices = self.assignments["profile_index"].to_numpy(dtype=np.int64)

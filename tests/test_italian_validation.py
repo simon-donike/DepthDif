@@ -127,6 +127,71 @@ class ItalianValidationTest(unittest.TestCase):
             self.assertEqual(metadata["profile_count"], 1)
             self.assertEqual(len(metadata["screening_registry_sha256"]), 64)
 
+    def test_zero_input_minimum_keeps_only_points_with_target_support(self) -> None:
+        """Zero conditioning support is allowed, but a valid target is still needed."""
+        sample = {
+            "x": torch.zeros(3, 2, 2),
+            "x_valid_mask": torch.zeros(3, 2, 2, dtype=torch.bool),
+            "y": torch.zeros(3, 2, 2),
+            "y_valid_mask": torch.ones(3, 2, 2, dtype=torch.bool),
+            "y_glorys": torch.zeros(3, 2, 2),
+            "y_glorys_valid_mask": torch.ones(3, 2, 2, dtype=torch.bool),
+            "climatology": torch.zeros(3, 2, 2),
+            "land_mask": torch.ones(1, 2, 2, dtype=torch.bool),
+        }
+
+        def make_callback(minimum: int, *, target_supported: bool):
+            """Set up one point without constructing the dataset-backed cohort."""
+            callback = ItalianValidationCallback.__new__(ItalianValidationCallback)
+            callback.config = ItalianValidationConfig(
+                profiles_path=Path("toy.csv"),
+                batch_size=1,
+                min_input_profiles=minimum,
+            )
+            toy_sample = dict(sample)
+            if not target_supported:
+                toy_sample["y_valid_mask"] = torch.zeros_like(
+                    toy_sample["y_valid_mask"]
+                )
+                toy_sample["y_glorys_valid_mask"] = torch.zeros_like(
+                    toy_sample["y_glorys_valid_mask"]
+                )
+            callback.cohort = SimpleNamespace(
+                patch_indices=[0],
+                assignments=pd.DataFrame(
+                    [
+                        {
+                            "patch_index": 0,
+                            "row": 0,
+                            "col": 0,
+                            "depth_index_lower": 1,
+                            "depth_index_upper": 1,
+                            "depth_weight": 0.0,
+                        }
+                    ]
+                ),
+                masked_sample=lambda _index: toy_sample,
+            )
+            return callback
+
+        zero_threshold = make_callback(0, target_supported=True)
+        batches = list(zero_threshold._batches())
+        self.assertEqual(len(batches), 1)
+        self.assertFalse(batches[0][1]["x_valid_mask"].any())
+        self.assertEqual(len(batches[0][2]), 1)
+
+        positive_threshold = make_callback(1, target_supported=True)
+        self.assertEqual(list(positive_threshold._batches()), [])
+
+        no_target = make_callback(0, target_supported=False)
+        self.assertEqual(list(no_target._batches()), [])
+
+    def test_negative_italian_input_minimum_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "must be nonnegative"):
+            ItalianValidationConfig(
+                profiles_path=Path("toy.csv"), min_input_profiles=-1
+            )
+
     def test_missing_xbt_inputs_disable_diagnostic_without_stopping_training(
         self,
     ) -> None:
