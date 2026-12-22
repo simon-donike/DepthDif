@@ -1,4 +1,4 @@
-"""Bounded, isolated validation against archive-screened EN4 profile holdouts."""
+"""Isolated validation against archive-screened EN4 profile holdouts."""
 
 from __future__ import annotations
 
@@ -21,13 +21,25 @@ from depth_recon.utils.en4_candidate_validation import (
 from depth_recon.utils.normalizations import salinity_normalize, temperature_normalize
 from depth_recon.utils.reconstruction_validation import _evaluation_rng
 from depth_recon.utils.validation_denoise import log_wandb_depth_errors
+from depth_recon.utils.italian_validation import score_italian_predictions
 
 AUDIT_STATUS = "no_spatiotemporal_candidate"
 PREFIX = "val/en4_archive_holdout"
+METRIC_DEPTH_BANDS_M = (
+    0.0,
+    10.0,
+    50.0,
+    100.0,
+    200.0,
+    500.0,
+    700.0,
+    2000.0,
+    float("inf"),
+)
 
 
 class EN4ArchiveHoldoutValidation(pl.Callback):
-    """Evaluate up to 32 fixed patches at the first real validation check each epoch."""
+    """Evaluate every eligible fixed EN4 holdout patch once per validation epoch."""
 
     def __init__(
         self,
@@ -36,7 +48,7 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
         candidate_df: pd.DataFrame,
         audit_path: str | Path,
         output_dir: str | Path,
-        sample_count: int = 32,
+        sample_count: int | None = None,
         batch_size: int = 4,
         seed: int = 7,
         holdout_fraction: float = 0.2,
@@ -45,9 +57,14 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
     ) -> None:
         """Keep audit provenance and defer patch loading until real validation."""
         super().__init__()
-        if min(sample_count, batch_size, min_input_profiles) < 1 or seed < 0:
+        if (
+            (sample_count is not None and sample_count < 1)
+            or min(batch_size, min_input_profiles) < 1
+            or seed < 0
+        ):
             raise ValueError(
-                "Holdout sample_count, batch_size and min_input_profiles must be positive; seed must be nonnegative."
+                "Holdout sample_count (when set), batch_size and min_input_profiles "
+                "must be positive; seed must be nonnegative."
             )
         if not 0 < holdout_fraction < 1 or max_profiles_to_plot < 0:
             raise ValueError(
@@ -73,7 +90,7 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
         with self.audit_path.open("rb") as stream:
             self.audit_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         self.output_dir = Path(output_dir)
-        self.sample_count = int(sample_count)
+        self.sample_count = None if sample_count is None else int(sample_count)
         self.batch_size = int(batch_size)
         self.seed = int(seed)
         self.holdout_fraction = float(holdout_fraction)
@@ -112,7 +129,9 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
         observed_by_patch: dict[int, set[tuple[int, int, int]]] = {}
         assignments = []
         tile = int(self.dataset.tile_size)
-        while dates and len(self.patch_indices) < self.sample_count:
+        while dates and (
+            self.sample_count is None or len(self.patch_indices) < self.sample_count
+        ):
             for date in list(dates):
                 # Select at most one eligible patch per date per round, so a
                 # dense cruise cannot consume the entire annual patch budget.
@@ -183,7 +202,10 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                     break
                 else:
                     dates.remove(date)
-                if len(self.patch_indices) == self.sample_count:
+                if (
+                    self.sample_count is not None
+                    and len(self.patch_indices) >= self.sample_count
+                ):
                     break
         if not assignments:
             raise ValueError(
@@ -211,6 +233,7 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
             "seed": self.seed,
             "holdout_fraction": self.holdout_fraction,
             "requested_patch_count": self.sample_count,
+            "selected_patch_count": len(self.patch_indices),
             "batch_size": self.batch_size,
             "min_input_locations": self.min_input_profiles,
             "retained_input_locations_min": min(
@@ -267,13 +290,27 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
             error = np.where(support, error, 0.0)
             output.append(
                 np.stack(
-                    (np.square(error).sum(0), np.abs(error).sum(0), support.sum(0))
+                    (
+                        np.square(error).sum(0),
+                        np.abs(error).sum(0),
+                        support.sum(0),
+                        np.where(support, error, 0.0).sum(0),
+                    )
                 )
             )
         return np.stack(output)
 
     def _consume_batch(
-        self, batch, prediction, indices, fields, statistics, counts, examples
+        self,
+        batch,
+        prediction,
+        indices,
+        fields,
+        statistics,
+        counts,
+        examples,
+        metric_rows,
+        signed_statistics,
     ):
         """Match predictions to immutable patch indices and accumulate raw-profile errors."""
         for local_index, index in enumerate(indices):
@@ -308,9 +345,60 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                 )
                 glorys_values = glorys[:, yy, xx].T.detach().float().cpu().numpy()
                 observed = self.references[field][assigned.index.to_numpy()]
+                corrected = normalize(
+                    mode="denorm", tensor=batch[key][local_index].float()
+                )[:, yy, xx].T.detach().float().cpu().numpy()
+                corrected_domain = batch[f"{key}_valid_mask"][
+                    local_index
+                ].bool().clone()
+                if "land_mask" in batch:
+                    corrected_domain &= batch["land_mask"][local_index].bool()
+                corrected_domain = (
+                    corrected_domain[:, yy, xx].T.detach().cpu().numpy().astype(bool)
+                )
+                corrected = np.where(corrected_domain, corrected, np.nan)
+                climatology_key = (
+                    "climatology_salinity" if field == "salinity" else "climatology"
+                )
+                if climatology_key not in batch:
+                    raise ValueError(
+                        f"EN4 archive validation requires {climatology_key!r} "
+                        "to match Italian validation baselines."
+                    )
+                climatology = normalize(
+                    mode="denorm",
+                    tensor=batch[climatology_key][local_index].float(),
+                )[:, yy, xx].T.detach().float().cpu().numpy()
+                for position, (_, item) in enumerate(assigned.iterrows()):
+                    baseline_support = (
+                        np.isfinite(observed[position])
+                        & np.isfinite(glorys_values[position])
+                        & np.isfinite(corrected[position])
+                        & np.isfinite(climatology[position])
+                    )
+                    for depth_index in np.flatnonzero(baseline_support):
+                        metric_rows[field].append(
+                            {
+                                "profile_id": (
+                                    f"{item.profile_source_file}:"
+                                    f"{int(item.source_profile_idx)}"
+                                ),
+                                "depth_m": float(self.depth_axis_m[depth_index]),
+                                "observation": float(observed[position, depth_index]),
+                                "model": float(pred_values[position, depth_index]),
+                                "raw_glorys": float(glorys_values[position, depth_index]),
+                                "corrected_glorys": float(
+                                    corrected[position, depth_index]
+                                ),
+                                "climatology": float(climatology[position, depth_index]),
+                            }
+                        )
                 stats = self._statistics(pred_values, glorys_values, observed)
                 statistics[field] += torch.as_tensor(
-                    stats, device=statistics[field].device
+                    stats[:, :3], device=statistics[field].device
+                )
+                signed_statistics[field] += torch.as_tensor(
+                    stats[:, 3], device=signed_statistics[field].device
                 )
                 supported = (np.isfinite(observed) & np.isfinite(glorys_values)).any(
                     axis=1
@@ -427,7 +515,7 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
 
     @torch.no_grad()
     def on_validation_epoch_end(self, trainer, pl_module):
-        """Reconstruct the bounded subset once per epoch, using active raw/EMA weights."""
+        """Reconstruct all selected patches once per epoch with active raw/EMA weights."""
         epoch = int(trainer.current_epoch)
         if trainer.sanity_checking or self._last_epoch == epoch:
             return
@@ -444,11 +532,20 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
             )
             for field in fields
         }
+        signed_statistics = {
+            field: torch.zeros(
+                (2, len(self.depth_axis_m)),
+                dtype=torch.float64,
+                device=pl_module.device,
+            )
+            for field in fields
+        }
         counts = {
             field: torch.zeros(2, dtype=torch.float64, device=pl_module.device)
             for field in fields
         }
         examples = {field: [] for field in fields}
+        metric_rows = {field: [] for field in fields}
         for batch_index, offset in enumerate(
             range(0, len(self.patch_indices), self.batch_size)
         ):
@@ -463,9 +560,28 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                 with trainer.precision_plugin.forward_context():
                     prediction = pl_module.predict_step(batch, batch_idx=batch_index)
                 self._consume_batch(
-                    batch, prediction, indices, fields, statistics, counts, examples
+                    batch,
+                    prediction,
+                    indices,
+                    fields,
+                    statistics,
+                    counts,
+                    examples,
+                    metric_rows,
+                    signed_statistics,
                 )
                 del prediction, batch
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            gathered_rows = [None] * trainer.world_size
+            torch.distributed.all_gather_object(gathered_rows, metric_rows)
+            metric_rows = {
+                field: [
+                    row
+                    for rank_rows in gathered_rows
+                    for row in rank_rows[field]
+                ]
+                for field in fields
+            }
         metrics = {
             f"{PREFIX}/patch_count": float(len(self.patch_indices)),
             f"{PREFIX}/selected_profile_count": float(len(self.assignments)),
@@ -482,8 +598,14 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
             statistics[field] = trainer.strategy.reduce(
                 statistics[field], reduce_op="sum"
             )
+            signed_statistics[field] = trainer.strategy.reduce(
+                signed_statistics[field], reduce_op="sum"
+            )
             counts[field] = trainer.strategy.reduce(counts[field], reduce_op="sum")
-            for label, stats in zip(("prediction", "glorys"), statistics[field]):
+            depth_axis = np.asarray(self.depth_axis_m, dtype=float)
+            for method_index, (label, stats) in enumerate(
+                zip(("prediction", "glorys"), statistics[field])
+            ):
                 squared, absolute, count = stats
                 supported = count > 0
                 prefix = f"{PREFIX}/{field}_{label}"
@@ -503,6 +625,42 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                 metrics[f"{prefix}_equal_depth_rmse"] = torch.sqrt(
                     squared[supported] / count[supported]
                 ).mean()
+                # Match Italian validation's pooled overall and canonical depth-band
+                # MAE/RMSE/bias/count metrics while retaining legacy flat keys.
+                for group, selected in (
+                    ("overall", torch.ones_like(count, dtype=torch.bool)),
+                    *(
+                        (
+                            f"{lower:g}_{upper:g}",
+                            torch.as_tensor(
+                                (depth_axis >= lower) & (depth_axis < upper),
+                                dtype=torch.bool,
+                                device=count.device,
+                            ),
+                        )
+                        for lower, upper in zip(
+                            METRIC_DEPTH_BANDS_M[:-1], METRIC_DEPTH_BANDS_M[1:]
+                        )
+                    ),
+                ):
+                    group_count = count[selected].sum()
+                    group_squared = squared[selected].sum()
+                    group_absolute = absolute[selected].sum()
+                    group_signed = signed_statistics[field][
+                        method_index, selected
+                    ].sum()
+                    metric_method = "model" if label == "prediction" else label
+                    group_prefix = f"{PREFIX}/{field}_{metric_method}/{group}"
+                    metrics[f"{group_prefix}/mae"] = (
+                        group_absolute / group_count.clamp_min(1)
+                    )
+                    metrics[f"{group_prefix}/rmse"] = torch.sqrt(
+                        group_squared / group_count.clamp_min(1)
+                    )
+                    metrics[f"{group_prefix}/bias"] = (
+                        group_signed / group_count.clamp_min(1)
+                    )
+                    metrics[f"{group_prefix}/count"] = group_count
             reference_rmse = metrics[f"{PREFIX}/{field}_glorys_rmse"]
             metrics[f"{PREFIX}/{field}_skill_vs_glorys"] = (
                 1 - metrics[f"{PREFIX}/{field}_prediction_rmse"] / reference_rmse
@@ -512,6 +670,35 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
             metrics[f"{PREFIX}/{field}_valid_values"] = statistics[field][0, 2].sum()
             metrics[f"{PREFIX}/{field}_validated_profile_count"] = counts[field][0]
             metrics[f"{PREFIX}/{field}_validated_location_count"] = counts[field][1]
+            frame = pd.DataFrame(
+                metric_rows[field],
+                columns=[
+                    "profile_id",
+                    "depth_m",
+                    "observation",
+                    "model",
+                    "raw_glorys",
+                    "corrected_glorys",
+                    "climatology",
+                ],
+            )
+            if not frame.empty:
+                scores = score_italian_predictions(
+                    frame,
+                    prediction_columns=(
+                        "model",
+                        "raw_glorys",
+                        "corrected_glorys",
+                        "climatology",
+                    ),
+                    bands_m=METRIC_DEPTH_BANDS_M,
+                )
+                for method, groups in scores.items():
+                    for group, values in groups.items():
+                        for metric, value in values.items():
+                            metrics[
+                                f"{PREFIX}/{field}_{method}/{group}/{metric}"
+                            ] = float(value)
         pl_module.log_dict(
             metrics, on_step=False, on_epoch=True, sync_dist=False, batch_size=1
         )

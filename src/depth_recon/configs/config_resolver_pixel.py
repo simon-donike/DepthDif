@@ -37,18 +37,32 @@ DEFAULT_PIXEL_INFERENCE_CONFIG_PATH = str(
     config_path("px_space", "inference_super_config.yaml")
 )
 FULL_RECONSTRUCTION_MONITOR = "val/full_reconstruction_score"
+EN4_EQUAL_PROFILE_MAE_MONITOR = (
+    "val/en4_archive_holdout/temperature_model/equal_profile/mae"
+)
 
 
 def apply_reconstruction_checkpoint_contract(training_cfg: dict[str, Any]) -> None:
-    """Require reconstruction-based selection, including for saved older configs."""
+    """Resolve checkpoint-selection settings, migrating legacy loss monitors."""
     trainer_cfg = training_cfg.setdefault("trainer", {})
     monitor = trainer_cfg.get("ckpt_monitor", FULL_RECONSTRUCTION_MONITOR)
-    if monitor not in {FULL_RECONSTRUCTION_MONITOR, "val/loss", "val/loss_ckpt"}:
+    if monitor not in {
+        FULL_RECONSTRUCTION_MONITOR,
+        EN4_EQUAL_PROFILE_MAE_MONITOR,
+        "val/loss",
+        "val/loss_ckpt",
+    }:
         raise ValueError(
-            f"Best checkpoints must monitor {FULL_RECONSTRUCTION_MONITOR}, got {monitor!r}."
+            f"Unsupported best-checkpoint monitor {monitor!r}."
         )
-    # Migrate old loss-based presets before writing effective run configurations.
-    trainer_cfg["ckpt_monitor"] = FULL_RECONSTRUCTION_MONITOR
+    if monitor in {"val/loss", "val/loss_ckpt"}:
+        # Migrate old loss-based presets before writing effective run configurations.
+        monitor = FULL_RECONSTRUCTION_MONITOR
+    trainer_cfg["ckpt_monitor"] = monitor
+    mode = trainer_cfg.get("ckpt_mode", "min")
+    if mode not in {"min", "max"}:
+        raise ValueError(f"Unsupported checkpoint mode {mode!r}; expected 'min' or 'max'.")
+    trainer_cfg["ckpt_mode"] = mode
     evaluation = training_cfg.setdefault("training", {}).setdefault(
         "reconstruction_eval", {}
     )

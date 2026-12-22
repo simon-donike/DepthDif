@@ -108,7 +108,11 @@ def build_en4_archive_holdout_callback(
         candidate_df=candidates,
         audit_path=path,
         output_dir=output_dir,
-        sample_count=int(cfg.get("sample_count", 32)),
+        sample_count=(
+            None
+            if cfg.get("sample_count") is None
+            else int(cfg["sample_count"])
+        ),
         batch_size=int(cfg.get("batch_size", 4)),
         seed=int(cfg.get("seed", 7)),
         holdout_fraction=float(cfg.get("holdout_fraction", 0.2)),
@@ -1033,11 +1037,15 @@ def main(
             uploaded_config_paths,
         )
     # Save the best checkpoint by monitored validation metric.
+    checkpoint_monitor = str(
+        trainer_cfg.get("ckpt_monitor", FULL_RECONSTRUCTION_MONITOR)
+    )
+    checkpoint_mode = str(trainer_cfg.get("ckpt_mode", "min"))
     checkpoint_callback = ModelCheckpoint(
         dirpath=str(run_dir),
         filename="best-epoch{epoch:03d}-step{step:09d}",
-        monitor=FULL_RECONSTRUCTION_MONITOR,
-        mode="min",
+        monitor=checkpoint_monitor,
+        mode=checkpoint_mode,
         save_top_k=3,
         save_last=False,
         save_on_train_epoch_end=False,

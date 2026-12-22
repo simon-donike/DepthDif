@@ -16,6 +16,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset, default_collate
 
 from depth_recon.configs.config_resolver_pixel import (
+    EN4_EQUAL_PROFILE_MAE_MONITOR,
     FULL_RECONSTRUCTION_MONITOR,
     apply_reconstruction_checkpoint_contract,
 )
@@ -155,6 +156,19 @@ class TestReconstructionValidation(unittest.TestCase):
         config["training"]["reconstruction_eval"]["sample_count"] = 0
         with self.assertRaisesRegex(ValueError, "sample_count"):
             apply_reconstruction_checkpoint_contract(config)
+
+    def test_contract_preserves_en4_equal_profile_checkpoint_monitor(self):
+        config = {
+            "trainer": {
+                "ckpt_monitor": EN4_EQUAL_PROFILE_MAE_MONITOR,
+                "ckpt_mode": "min",
+            }
+        }
+        apply_reconstruction_checkpoint_contract(config)
+        self.assertEqual(
+            config["trainer"]["ckpt_monitor"], EN4_EQUAL_PROFILE_MAE_MONITOR
+        )
+        self.assertEqual(config["trainer"]["ckpt_mode"], "min")
 
     def test_all_scenarios_pool_depths_and_ignore_unsupported_bands(self):
         dataset = _EvaluationDataset()

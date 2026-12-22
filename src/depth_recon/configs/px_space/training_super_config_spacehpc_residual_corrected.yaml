@@ -365,6 +365,15 @@ training:  # optimizer, trainer, and logging
       max_patch_images_to_log: 3  # individual full-patch reconstruction examples
       patch_batch_size: 8  # process all patches in bounded inference chunks
       image_depths_m: [0.0, 100.0, 500.0]  # full-patch reconstruction figure depths
+    en4_archive_holdout:  # archive-screened EN4 cohort independent of GLORYS
+      enabled: true  # enabled by default for training and checkpoint validation
+      candidate_profiles_path: instructions/en4_no_spatiotemporal_candidate_profiles.parquet
+      sample_count: null  # evaluate every eligible held-out profile (no patch cap)
+      batch_size: 4  # inference patches per batch
+      seed: 7  # fixed held-out cohort
+      holdout_fraction: 0.2  # location-level conditioning holdout
+      min_input_profiles: 8  # retain sufficient conditioning locations
+      max_profiles_to_plot: 4  # W&B profile examples
     hard_region_eval:  # fixed difficult-area prediction-versus-GLORYS monitor
       enabled: true  # run as part of each Lightning validation epoch
       regions_path: src/depth_recon/configs/evaluation/hard_regions_2016.yaml  # named provisional polygons
@@ -374,7 +383,7 @@ training:  # optimizer, trainer, and logging
       image_depths_m: [0.0, 100.0, 500.0]  # GLORYS/prediction/error figure depths
   trainer:  # PyTorch Lightning trainer
     seed: 7  # reproducible fresh initialization
-    require_fresh_start: true
+    require_fresh_start: false  # do not require a separate fresh output directory
     accumulate_grad_batches: 1  # exact global batch is enforced by the loader
     max_epochs: 10000  # extended HPC epoch limit
     accelerator: auto  # accelerator selection
@@ -385,7 +394,8 @@ training:  # optimizer, trainer, and logging
     matmul_precision: high  # torch matmul precision
     suppress_accumulate_grad_stream_mismatch_warning: true  # hide known warning
     suppress_lightning_pytree_warning: true  # hide Lightning warning
-    ckpt_monitor: val/full_reconstruction_score  # best-checkpoint metric
+    ckpt_monitor: val/en4_archive_holdout/temperature_model/equal_profile/mae
+    ckpt_mode: min  # lower held-out EN4 equal-profile MAE is better
     lr_logging_interval: step  # LR log cadence
     log_every_n_steps: 25  # trainer log cadence
     num_sanity_val_steps: 1  # startup val batches
@@ -397,8 +407,8 @@ training:  # optimizer, trainer, and logging
     enable_model_summary: true  # print model summary
     gradient_clip_val: 1.0  # gradient clip value
     early_stopping:  # optional monitored convergence stop
-      enabled: false  # baseline suite enables this explicitly
-      monitor: val/full_reconstruction_score  # metric watched for convergence
+      enabled: true  # stop when held-out EN4 equal-profile MAE plateaus
+      monitor: val/en4_archive_holdout/temperature_model/equal_profile/mae
       mode: min  # lower validation loss is better
       patience: 5  # validation epochs without improvement
       min_delta: 0.0  # minimum improvement threshold
@@ -409,8 +419,8 @@ training:  # optimizer, trainer, and logging
     project: DepthDif_Simon  # W&B project
     entity: esa-phi-lab  # W&B entity
     run_name: corrected_residual_t_scratch_global48_spacehpc
-    run_id: null  # optional stable W&B id for resumable suite tasks
-    resume: never  # fresh W&B identity for this experiment
+    run_id: null  # preserve this experiment's W&B identity
+    resume: allow  # W&B history resume; model weights still start from scratch
     group: null  # optional W&B run group
     job_type: null  # optional W&B job classification
     tags: null  # optional W&B tag list
@@ -426,14 +436,14 @@ training:  # optimizer, trainer, and logging
     batch_size: 48  # fallback; global_batch_size resolves the actual per-rank value
     global_batch_size: 48  # fixed across all GPU allocations
     val_batch_size: 12  # validation batch size
-    num_workers: 4  # train loader workers
-    val_num_workers: 4  # validation loader workers
+    num_workers: 8  # train loader workers
+    val_num_workers: 8  # validation loader workers
     persistent_workers: true  # keep train workers alive
     val_persistent_workers: false  # keep val workers alive
     prefetch_factor: 2  # batches prefetched per worker when workers are enabled
     multiprocessing_context: spawn  # start train workers with spawn for native handle safety
     shuffle: true  # shuffle train loader
-    val_shuffle: true  # intentionally shuffle validation
+    val_shuffle: false  # intentionally shuffle validation
     pin_memory: true  # use pinned host memory
   scheduler:  # learning-rate scheduling
     warmup:  # linear warmup
@@ -442,7 +452,7 @@ training:  # optimizer, trainer, and logging
       start_ratio: 0.2  # starting LR ratio
     reduce_on_plateau:  # plateau LR scheduler
       enabled: true  # enable plateau schedule
-      monitor: val/full_reconstruction_score  # monitored metric
+      monitor: val/en4_archive_holdout/temperature_model/equal_profile/mae
       interval: epoch  # evaluate plateau once per epoch
       mode: min  # optimize lower metric
       factor: 0.5  # LR decay factor

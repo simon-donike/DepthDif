@@ -88,6 +88,14 @@ class _Dataset(Dataset):
                 sample[f"y{suffix}"] = normalize(
                     mode="norm", tensor=torch.full((3, 4, 4), value + 2)
                 )
+                if suffix == "":
+                    sample["climatology"] = normalize(
+                        mode="norm", tensor=torch.full((3, 4, 4), value + 3)
+                    )
+                else:
+                    sample["climatology_salinity"] = normalize(
+                        mode="norm", tensor=torch.full((3, 4, 4), value + 3)
+                    )
                 sample[f"y{suffix}_valid_mask"] = torch.ones(3, 4, 4, dtype=torch.bool)
             self.samples.append(sample)
         for date in self._rows["date"].unique():
@@ -184,7 +192,7 @@ class _SaveResults(pl.Callback):
 
 class TestEN4ArchiveHoldout(unittest.TestCase):
     def _callback(self, root, dataset, **kwargs):
-        """Build an explicitly labelled audit fixture and bounded callback."""
+        """Build an explicitly labelled audit fixture and callback."""
         path = root / "audit.parquet"
         path.write_bytes(b"fixed audit fixture")
         return EN4ArchiveHoldoutValidation(
@@ -239,6 +247,25 @@ class TestEN4ArchiveHoldout(unittest.TestCase):
                         masked[f"y{suffix}"], dataset[index][f"y{suffix}"]
                     )
             self.assertFalse(dataset.heldout_argo_location_keys)
+
+    def test_uncapped_selection_covers_all_available_patches(self):
+        """The production-style no-cap setting must not stop at 32 or a small subset."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dataset = _Dataset()
+            callback = self._callback(Path(tmp), dataset, sample_count=None)
+            callback._select_patches(("temperature", "salinity"))
+            self.assertGreater(len(callback.patch_indices), 5)
+            selected = set(callback.assignments["profile_index"].tolist())
+            self.assertEqual(len(selected), len(callback.assignments))
+            assigned_locations = set(
+                callback.assignments[["date", "grid_row", "grid_col"]]
+                .itertuples(index=False, name=None)
+            )
+            self.assertEqual(assigned_locations, callback.holdouts)
+            self.assertEqual(
+                callback.selection["selected_patch_count"],
+                len(callback.patch_indices),
+            )
 
     def test_existing_manifest_cannot_be_silently_replaced(self):
         """Resume preserves the exact cohort and rejects changed provenance."""
@@ -297,6 +324,51 @@ class TestEN4ArchiveHoldout(unittest.TestCase):
                     self.assertAlmostEqual(
                         float(metrics[f"{PREFIX}/{field}_prediction_rmse"]),
                         1.0,
+                        places=4,
+                    )
+                    self.assertAlmostEqual(
+                        float(metrics[f"{PREFIX}/{field}_model/overall/mae"]),
+                        1.0,
+                        places=4,
+                    )
+                    self.assertAlmostEqual(
+                        float(metrics[f"{PREFIX}/{field}_model/overall/bias"]),
+                        1.0,
+                        places=4,
+                    )
+                    self.assertGreater(
+                        float(metrics[f"{PREFIX}/{field}_model/overall/count"]),
+                        0,
+                    )
+                    self.assertAlmostEqual(
+                        float(
+                            metrics[
+                                f"{PREFIX}/{field}_model/equal_profile/mae"
+                            ]
+                        ),
+                        1.0,
+                        places=4,
+                    )
+                    for method in (
+                        "raw_glorys",
+                        "corrected_glorys",
+                        "climatology",
+                    ):
+                        self.assertGreater(
+                            float(
+                                metrics[
+                                    f"{PREFIX}/{field}_{method}/overall/count"
+                                ]
+                            ),
+                            0,
+                        )
+                    self.assertAlmostEqual(
+                        float(
+                            metrics[
+                                f"{PREFIX}/{field}_glorys/100_200/rmse"
+                            ]
+                        ),
+                        2.0,
                         places=4,
                     )
                     self.assertAlmostEqual(
