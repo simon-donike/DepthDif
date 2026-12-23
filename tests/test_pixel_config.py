@@ -178,6 +178,12 @@ class TestPixelConfig(unittest.TestCase):
             "training_super_config_hpc.yaml",
             "training_super_config_spacehpc_glorys.yaml",
         }
+        residual_configs = {
+            "training_super_config_spacehpc_residual_corrected.yaml",
+            "training_super_config_spacehpc_residual_uncorrected.yaml",
+            "training_super_config_spacehpc_residual_corrected_ambient_finetune.yaml",
+            "training_super_config_spacehpc_residual_uncorrected_ambient_finetune.yaml",
+        }
 
         for config_path in config_paths:
             with self.subTest(config_path=config_path):
@@ -197,11 +203,11 @@ class TestPixelConfig(unittest.TestCase):
                     dataset_cfg["selection"]["require_argo_for_train"],
                     config_path.name in ambient_stage_configs
                     or local_reproduction
-                    or corrected_residual,
+                    or config_path.name in residual_configs,
                 )
                 self.assertEqual(
                     dataset_cfg["selection"]["filter_bad_argo_quality"],
-                    corrected_residual,
+                    config_path.name in residual_configs,
                 )
                 self.assertEqual(
                     dataset_cfg["surface_conditioning"]["sources"],
@@ -212,6 +218,37 @@ class TestPixelConfig(unittest.TestCase):
                     ),
                 )
                 self.assertEqual(payload["model"]["condition_eo_channels"], 1)
+                archive_holdout = payload["training"]["training"]["en4_archive_holdout"]
+                self.assertEqual(archive_holdout["batch_size_per_rank"], 16)
+                self.assertFalse("holdout_fraction" in archive_holdout)
+                self.assertEqual(
+                    archive_holdout["profile_split_path"],
+                    "src/depth_recon/configs/evaluation/en4_2016_frozen_profile_split.json.gz",
+                )
+                self.assertTrue(Path(archive_holdout["profile_split_path"]).is_file())
+                validation = archive_holdout["validation"]
+                test = archive_holdout["test"]
+                self.assertEqual(validation["cohort"], "validation")
+                self.assertEqual(test["cohort"], "test")
+                self.assertTrue(Path(validation["target_profiles_path"]).is_file())
+                self.assertTrue(Path(test["target_profiles_path"]).is_file())
+                self.assertEqual(validation["sampler"], "ddim")
+                self.assertEqual(validation["steps"], 100)
+                self.assertEqual(test["sampler"], "ddpm")
+                self.assertEqual(test["steps"], 1000)
+                self.assertTrue(test["enabled"])
+                if config_path.name in residual_configs:
+                    italian = payload["training"]["training"]["italian_validation"]
+                    self.assertEqual(italian["validation"]["batch_size_per_rank"], 2)
+                    self.assertEqual(italian["test"]["batch_size_per_rank"], 2)
+                    self.assertEqual(italian["profiles_path"], "hpc_residual/italian/profiles.csv")
+                if config_path.name.endswith("_ambient_finetune.yaml"):
+                    self.assertTrue(payload["model"]["ambient_occlusion"]["enabled"])
+                    self.assertTrue(payload["model"]["load_checkpoint_only"])
+                    self.assertIsInstance(payload["model"]["resume_checkpoint"], str)
+                    self.assertEqual(payload["training"]["training"]["lr"], 1.0e-5)
+                    self.assertIsNone(payload["training"]["wandb"]["run_id"])
+                    self.assertEqual(payload["training"]["wandb"]["resume"], "never")
                 if config_path.name.startswith("training_"):
                     self.assertFalse(dataset_cfg["finetune_sampling"]["enabled"])
                     validation_sampling = payload["training"]["training"][
@@ -228,7 +265,9 @@ class TestPixelConfig(unittest.TestCase):
                     ]
                     self.assertEqual(
                         candidate_eval["enabled"],
-                        not (local_reproduction or corrected_residual),
+                        not (
+                            local_reproduction or config_path.name in residual_configs
+                        ),
                     )
                     self.assertEqual(
                         candidate_eval["candidate_profiles_path"],

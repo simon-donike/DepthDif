@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
+import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +22,7 @@ from typing import Any
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytorch_lightning as pl
 import torch
 from pytorch_lightning.callbacks import (
@@ -55,6 +58,7 @@ from depth_recon.utils.en4_candidate_validation import EN4CandidateValidationCal
 from depth_recon.utils.en4_archive_holdout import (
     AUDIT_STATUS,
     EN4ArchiveHoldoutValidation,
+    EN4ArchiveTestValidation,
 )
 from depth_recon.utils.hard_region_validation import HardRegionValidationCallback
 from depth_recon.utils.italian_validation import build_italian_validation_callback
@@ -67,6 +71,83 @@ from depth_recon.configs.config_resolver_pixel import (
 )
 
 PIXEL_TRAINING_CONFIG_PATH = DEFAULT_PIXEL_TRAINING_CONFIG_PATH
+
+
+def load_frozen_en4_profile_split(path: Path) -> dict[str, Any]:
+    """Load a checked-in, optionally gzip-compressed frozen EN4 cohort manifest."""
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            return json.load(stream)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_frozen_en4_target_ids(
+    *,
+    config: Mapping[str, Any],
+    stage: str,
+    validation_year: int,
+    candidate_path: Path,
+) -> set[str]:
+    """Load one stage's target identities from the configured frozen split manifest."""
+    manifest_value = config.get("profile_split_path")
+    if not manifest_value:
+        raise ValueError("EN4 archive holdout requires profile_split_path.")
+    manifest_path = Path(str(manifest_value)).expanduser()
+    if not manifest_path.is_absolute() and not manifest_path.exists():
+        manifest_path = Path(__file__).resolve().parent / manifest_path
+    split = load_frozen_en4_profile_split(manifest_path)
+    if int(split.get("validation_year", -1)) != int(validation_year):
+        raise ValueError("Frozen EN4 profile split year does not match val_year.")
+    with candidate_path.open("rb") as stream:
+        candidate_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    if split.get("source_candidate_sha256") != candidate_sha256:
+        raise ValueError("Frozen EN4 split manifest does not match candidate file.")
+
+    stage_key = str(config.get(stage, {}).get("cohort", stage))
+    if stage_key not in {"validation", "test"}:
+        raise ValueError(f"Unsupported EN4 profile split cohort: {stage_key!r}")
+    ids_key = f"{stage_key}_source_keys"
+    count_key = f"{stage_key}_profile_count"
+    manifest_ids = set(split.get(ids_key, ()))
+    expected_count = split.get(count_key)
+    if expected_count is None or len(manifest_ids) != int(expected_count):
+        raise ValueError(
+            f"Frozen EN4 {stage_key} cohort count does not match its manifest."
+        )
+    stage_config = config.get(stage, {})
+    target_path_value = stage_config.get("target_profiles_path")
+    if not target_path_value:
+        raise ValueError(
+            f"EN4 {stage} config requires target_profiles_path for its frozen cohort."
+        )
+    target_path = Path(str(target_path_value)).expanduser()
+    if not target_path.is_absolute() and not target_path.exists():
+        target_path = Path(__file__).resolve().parent / target_path
+    if not target_path.is_file():
+        raise FileNotFoundError(f"Frozen EN4 target list does not exist: {target_path}")
+    expected_sha256 = stage_config.get("target_profiles_sha256")
+    with target_path.open("rb") as stream:
+        target_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    if expected_sha256 and target_sha256.lower() != str(expected_sha256).lower():
+        raise ValueError(f"Frozen EN4 target-list SHA256 does not match: {target_path}")
+    frame = pd.read_parquet(
+        target_path, columns=["profile_source_file", "source_profile_idx"]
+    )
+    if frame.duplicated(["profile_source_file", "source_profile_idx"]).any():
+        raise ValueError(f"Frozen EN4 target list contains duplicate rows: {target_path}")
+    target_ids = {
+        f"{source_file}:{int(source_index)}"
+        for source_file, source_index in frame.itertuples(index=False, name=None)
+    }
+    if len(target_ids) != int(expected_count):
+        raise ValueError(
+            f"Frozen EN4 {stage_key} target-list count does not match its manifest."
+        )
+    if target_ids != manifest_ids:
+        raise ValueError(
+            f"Frozen EN4 {stage_key} target list does not match its manifest cohort."
+        )
+    return target_ids
 
 
 def build_en4_archive_holdout_callback(
@@ -102,22 +183,104 @@ def build_en4_archive_holdout_callback(
         profile_store=val_dataset.argo_store,
         audit_status=AUDIT_STATUS,
         require_quality=True,
+        keep_unusable=True,
     )
-    return EN4ArchiveHoldoutValidation(
+    validation_cfg = cfg.get("validation", {})
+    target_ids = load_frozen_en4_target_ids(
+        config=cfg,
+        stage="validation",
+        validation_year=int(validation_year),
+        candidate_path=path,
+    )
+    evaluation_sampler = str(validation_cfg.get("sampler", "ddim"))
+    evaluation_steps = int(
+        validation_cfg.get(
+            "steps",
+            settings.get("validation_sampling", {}).get("ddim_num_timesteps", 100),
+        )
+    )
+    batch_size_per_rank = int(
+        cfg.get(
+            "batch_size_per_rank",
+            cfg.get("batch_size", 4),
+        )
+    )
+    callback = EN4ArchiveHoldoutValidation(
         dataset=val_dataset,
         candidate_df=candidates,
         audit_path=path,
         output_dir=output_dir,
-        sample_count=(
-            None
-            if cfg.get("sample_count") is None
-            else int(cfg["sample_count"])
-        ),
-        batch_size=int(cfg.get("batch_size", 4)),
+        batch_size_per_rank=batch_size_per_rank,
         seed=int(cfg.get("seed", 7)),
-        holdout_fraction=float(cfg.get("holdout_fraction", 0.2)),
         min_input_profiles=int(cfg.get("min_input_profiles", 8)),
         max_profiles_to_plot=int(cfg.get("max_profiles_to_plot", 4)),
+        target_profile_ids=target_ids,
+        ddim_num_timesteps=int(
+            settings.get("validation_sampling", {}).get("ddim_num_timesteps", 100)
+        ),
+        evaluation_sampler=evaluation_sampler,
+        evaluation_steps=evaluation_steps,
+    )
+    return callback
+
+
+def build_en4_archive_test_callback(
+    *,
+    val_dataset: ArgoGeoTIFFGriddedPatchDataset,
+    data_cfg: dict[str, Any],
+    training_cfg: dict[str, Any],
+    output_dir: Path,
+    candidate_df: Any | None = None,
+) -> EN4ArchiveTestValidation | None:
+    """Build the frozen 60K test cohort, leaving every non-test profile as input."""
+    settings = training_cfg.get("training", {})
+    cfg = settings.get("en4_archive_holdout", {})
+    test_cfg = cfg.get("test", {})
+    if not bool(cfg.get("enabled", False)) or not bool(
+        test_cfg.get("enabled", cfg.get("test_enabled", True))
+    ):
+        return None
+    validation_year = int(data_cfg.get("split", {}).get("val_year", 2016))
+    path = Path(str(cfg["candidate_profiles_path"])).expanduser()
+    if not path.is_absolute() and not path.exists():
+        path = Path(__file__).resolve().parent / path
+    target_ids = load_frozen_en4_target_ids(
+        config=cfg,
+        stage="test",
+        validation_year=validation_year,
+        candidate_path=path,
+    )
+    evaluation_sampler = str(test_cfg.get("sampler", "ddpm"))
+    evaluation_steps = int(test_cfg.get("steps", 1000))
+    candidates = candidate_df
+    if candidates is None:
+        candidates = load_en4_candidate_profiles(
+            context=load_dataset_context(val_dataset.root_dir),
+            date_year=validation_year,
+            candidate_profiles_path=path,
+            profile_store=val_dataset.argo_store,
+            audit_status=AUDIT_STATUS,
+            require_quality=True,
+            keep_unusable=True,
+        )
+    return EN4ArchiveTestValidation(
+        dataset=val_dataset,
+        candidate_df=candidates,
+        audit_path=path,
+        output_dir=output_dir,
+        batch_size_per_rank=int(
+            cfg.get("batch_size_per_rank", cfg.get("batch_size", 16))
+        ),
+        seed=int(cfg.get("seed", 7)),
+        min_input_profiles=int(cfg.get("min_input_profiles", 0)),
+        max_profiles_to_plot=int(cfg.get("max_profiles_to_plot", 4)),
+        target_profile_ids=target_ids,
+        metric_prefix="test/en4_archive_holdout",
+        ddim_num_timesteps=int(
+            settings.get("validation_sampling", {}).get("ddim_num_timesteps", 100)
+        ),
+        evaluation_sampler=evaluation_sampler,
+        evaluation_steps=evaluation_steps,
     )
 
 
@@ -226,6 +389,7 @@ def build_italian_validation_callback_for_model(
     data_cfg: dict[str, Any],
     training_cfg: dict[str, Any],
     data_config_path: str | Path,
+    test_mode: bool = False,
 ) -> pl.Callback | None:
     """Build the independent Italian validation callback from resolved configs."""
     italian_cfg = training_cfg.get("training", {}).get("italian_validation", {})
@@ -236,6 +400,7 @@ def build_italian_validation_callback_for_model(
         data_config=data_cfg,
         training_config=training_cfg,
         data_config_path=data_config_path,
+        test_mode=test_mode,
     )
 
 
@@ -724,7 +889,7 @@ def main(
     fast_dev_run: int = 0,
     scenario: str | None = None,
     run_dir_value: str | None = None,
-    validate_only: bool = False,
+    test_only: bool = False,
 ) -> None:
     """Run the script entry point.
 
@@ -734,7 +899,7 @@ def main(
         fast_dev_run (int): Number of fast-dev-run batches.
         scenario (str | None): Optional high-level training scenario.
         run_dir_value (str | None): Optional explicit output directory.
-        validate_only (bool): Run one validation pass without fitting.
+        test_only (bool): Run only the configured EN4 and Italian test cohorts.
 
     Returns:
         None: No value is returned.
@@ -810,6 +975,8 @@ def main(
 
     # Resolve checkpoint paths once so failure happens early before trainer/model setup.
     resume_ckpt_path = resolve_resume_ckpt_path(model_cfg)
+    if test_only and resume_ckpt_path is None:
+        raise ValueError("--skip-training requires model.resume_checkpoint.")
     load_checkpoint_only = resolve_load_checkpoint_only(model_cfg)
     trainer_cfg = training_cfg.get("trainer", model_cfg.get("trainer", {}))
     model_type = resolve_model_type(model_cfg)
@@ -931,6 +1098,15 @@ def main(
         training_cfg=training_cfg,
         output_dir=run_dir,
     )
+    en4_archive_test_callback = build_en4_archive_test_callback(
+        val_dataset=val_dataset,
+        data_cfg=data_cfg,
+        training_cfg=training_cfg,
+        output_dir=run_dir,
+        candidate_df=(
+            None if en4_archive_callback is None else en4_archive_callback.candidates
+        ),
+    )
     en4_candidate_callback = build_en4_candidate_validation_callback(
         val_dataset=val_dataset,
         data_cfg=data_cfg,
@@ -1007,9 +1183,24 @@ def main(
         training_cfg=training_cfg,
         data_config_path=effective_data_config_path,
     )
+    italian_test_callback = build_italian_validation_callback_for_model(
+        data_cfg=data_cfg,
+        training_cfg=training_cfg,
+        data_config_path=effective_data_config_path,
+        test_mode=True,
+    )
     if italian_validation_callback is not None:
         # Keep evaluation evidence with this run's checkpoints, independent of W&B's cache.
         italian_validation_callback.output_dir = run_dir
+    if italian_test_callback is not None:
+        italian_test_callback.output_dir = run_dir
+    if (
+        italian_validation_callback is not None
+        and italian_test_callback is not None
+        and sorted(italian_validation_callback.profiles.profile_id.astype(str))
+        != sorted(italian_test_callback.profiles.profile_id.astype(str))
+    ):
+        raise ValueError("Italian validation and test cohorts must be identical.")
     if resume_ckpt_path is not None and load_checkpoint_only:
         # Weight-only loading intentionally skips optimizer, scheduler, and trainer state.
         weight_source = load_weights_only_checkpoint(model, resume_ckpt_path)
@@ -1085,7 +1276,7 @@ def main(
         None if model_type in baseline_model_types else build_ema_callback(model_cfg)
     )
     callbacks: list[pl.Callback] = []
-    if not validate_only:
+    if not test_only:
         callbacks.extend([checkpoint_callback, latest_checkpoint_callback])
         if model_type != "idw_baseline":
             callbacks.append(lr_monitor_callback)
@@ -1100,14 +1291,21 @@ def main(
         early_stopping_callback = build_early_stopping_callback(training_cfg)
         if early_stopping_callback is not None:
             callbacks.append(early_stopping_callback)
+    elif test_only and ema_callback is not None and not load_checkpoint_only:
+        # Restore EMA state from a full checkpoint for test-only evaluation.
+        callbacks.append(ema_callback)
     if en4_candidate_callback is not None:
         callbacks.append(en4_candidate_callback)
     if en4_archive_callback is not None:
         callbacks.append(en4_archive_callback)
+    if en4_archive_test_callback is not None:
+        callbacks.append(en4_archive_test_callback)
     if hard_region_callback is not None:
         callbacks.append(hard_region_callback)
     if italian_validation_callback is not None:
         callbacks.append(italian_validation_callback)
+    if italian_test_callback is not None:
+        callbacks.append(italian_test_callback)
     reconstruction_cfg = training_cfg.get("training", {}).get("reconstruction_eval", {})
     reconstruction_callback = FullReconstructionValidation(
         dataset=val_dataset,
@@ -1164,6 +1362,7 @@ def main(
         val_check_interval=trainer_cfg.get("val_check_interval", 1.0),
         limit_train_batches=limit_train_batches,
         limit_val_batches=limit_val_batches,
+        limit_test_batches=1,
         enable_model_summary=bool(trainer_cfg.get("enable_model_summary", True)),
         gradient_clip_val=float(trainer_cfg.get("gradient_clip_val", 0.0)),
         accumulate_grad_batches=int(trainer_cfg.get("accumulate_grad_batches", 1)),
@@ -1186,21 +1385,21 @@ def main(
                 f"{float(finetune_summary.get('actual_hard_fraction', 0.0)):.3f}"
             )
 
-    if validate_only:
-        # Weight-only loading occurs above; full checkpoint validation is delegated
-        # to Lightning when load_checkpoint_only is disabled.
-        validation_ckpt_path = None if load_checkpoint_only else resume_ckpt_path
-        trainer.validate(
-            model=model,
-            datamodule=datamodule,
-            ckpt_path=validation_ckpt_path,
-        )
-    else:
+    if not test_only:
         # Start from scratch or restore the complete optimizer/trainer state.
         fit_ckpt_path = None if load_checkpoint_only else resume_ckpt_path
         trainer.fit(model=model, datamodule=datamodule, ckpt_path=fit_ckpt_path)
         # Preserve the established handoff artifact in addition to last.ckpt.
         trainer.save_checkpoint(str(run_dir / "final.ckpt"))
+    test_ckpt_path = (
+        None if load_checkpoint_only else resume_ckpt_path
+    ) if test_only else None
+    trainer.test(
+        model=model,
+        dataloaders=datamodule.val_dataloader(),
+        ckpt_path=test_ckpt_path,
+        verbose=False,
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -1245,9 +1444,10 @@ def parse_args() -> argparse.Namespace:
         help="Optional explicit directory for checkpoints and resolved config snapshots.",
     )
     parser.add_argument(
-        "--validate-only",
+        "--skip-training",
         action="store_true",
-        help="Run validation and configured validation callbacks without fitting.",
+        dest="test_only",
+        help="Skip fitting and validation; run only the EN4 and Italian test cohorts.",
     )
     return parser.parse_args()
 
@@ -1260,7 +1460,7 @@ if __name__ == "__main__":
         fast_dev_run=args.fast_dev_run,
         scenario=args.scenario,
         run_dir_value=args.run_dir,
-        validate_only=bool(args.validate_only),
+        test_only=bool(args.test_only),
     )
 
 """

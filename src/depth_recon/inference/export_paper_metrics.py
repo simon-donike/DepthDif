@@ -1003,6 +1003,7 @@ def load_en4_candidate_profiles(
     profile_store: ArgoGeoTIFFProfileStore | None = None,
     audit_status: str | None = None,
     require_quality: bool = False,
+    keep_unusable: bool = False,
 ) -> pd.DataFrame:
     """Load usable EN4 profiles for one target date or year, with optional audit/QC filters."""
     if (date_value is None) == (date_year is None):
@@ -1081,11 +1082,12 @@ def load_en4_candidate_profiles(
         temp_counts = temp_valid.sum(axis=1).astype(np.int64)
         sal_counts = sal_valid.sum(axis=1).astype(np.int64)
         usable = (temp_counts > 0) | (sal_counts > 0)
-        profile_indices = all_indices[usable]
+        retained = np.ones_like(usable, dtype=bool) if keep_unusable else usable
+        profile_indices = all_indices[retained]
         if profile_source_files is not None:
-            profile_source_files = profile_source_files[usable]
+            profile_source_files = profile_source_files[retained]
         if source_profile_indices is not None:
-            source_profile_indices = source_profile_indices[usable]
+            source_profile_indices = source_profile_indices[retained]
         if profile_indices.size == 0:
             raise RuntimeError(
                 f"No valid EN4/ARGO candidate profiles found for {selection}."
@@ -1098,8 +1100,8 @@ def load_en4_candidate_profiles(
             {"date": target_dates[profile_indices], "grid_row": rows, "grid_col": cols}
         ).drop_duplicates(ignore_index=True)
         records: list[dict[str, Any]] = []
-        temp_counts = temp_counts[usable]
-        sal_counts = sal_counts[usable]
+        temp_counts = temp_counts[retained]
+        sal_counts = sal_counts[retained]
         for local_idx, profile_idx in enumerate(profile_indices.tolist()):
             grid_row = int(rows[int(local_idx)])
             grid_col = int(cols[int(local_idx)])

@@ -146,12 +146,23 @@ scheduling/early stopping retain their existing behavior.
 
 ## Held-out EN4 with no historical archive candidate
 
-An opt-in benchmark logs under `val/en4_archive_holdout/`, separately from the
-128-patch checkpoint evaluator and the conditioning-consistency plots. It uses
-up to **32 fixed patches globally**, in inference batches of four, at the **first
-non-sanity validation check of each epoch**. Later checks in that epoch skip it;
-the callback saves its last evaluated epoch for mid-epoch resume. It uses the
-active validation weights, including EMA when configured, and logs that choice.
+The benchmark logs under `val/en4_archive_holdout/`, separately from the
+128-patch checkpoint evaluator and the conditioning-consistency plots. The
+compressed JSON split manifest
+`src/depth_recon/configs/evaluation/en4_2016_frozen_profile_split.json.gz`
+freezes **30,362 validation targets** and **60,723 test targets**, sampled
+without replacement from the 297,561 supplied 2016 candidate profiles. These
+are 5% and 10%, respectively, of the 607,234-profile 2016 EN4 store.
+The frozen rows are materialized at
+`instructions/en4_2016_validation_target_profiles.parquet` and
+`instructions/en4_2016_test_target_profiles.parquet`.
+Validation evaluates the fixed 30,362-profile cohort once per epoch in batches
+of 16 patches per GPU/rank,
+using DDIM-100 in the residual presets. This keeps validation fast.
+After fitting, the test pass evaluates the separate 60,723-profile EN4 cohort
+with DDPM-1000 and repeats the same Italian XBT cohort used for validation.
+These log under `test/en4_archive_holdout/` and
+`test/italian_validation/`, respectively.
 
 ```bash
 /work/envs/depth/bin/python train.py --scenario temperature \
@@ -169,15 +180,16 @@ provenance keys must match the local compact profile store. Scored references
 always apply the configured accepted ARGO QC flags, even if training disables
 QC filtering; the existing treatment of missing QC flags is preserved.
 
-Selection cycles through seeded, shuffled validation dates and patch candidates
-to spread the bounded subset across the year. Each patch holds out 20% of its
-available candidate locations, rounded with a minimum of one, while retaining
-at least eight observed grid locations. A global date/location holdout set
-removes every depth of temperature and salinity, including colocated duplicate
-records and overlapping patches. Only copied conditioning tensors and their
-masks are edited. The shared dataset, training inputs, normal shuffled loader,
-128-patch checkpoint score and loss remain unchanged. If fewer patches qualify,
-the actual count is logged; an empty selection fails explicitly.
+Target identities are frozen in the manifest; no per-patch `holdout_fraction`
+selection is performed. Every target is assigned to one eligible reconstruction
+patch. Validation masks only its 30,362 target profiles, while the 60,723 test cohort
+and all other profiles remain eligible conditioning inputs. Testing does the
+inverse: it masks only the 60K test targets, and validation targets remain
+eligible inputs. Masking is applied at date/grid locations and all depths of
+temperature and salinity are removed at those locations, including colocated
+duplicates and overlapping patches. Only copied conditioning tensors and their
+masks are edited; the shared dataset, normal shuffled loader, checkpoint score
+and training loss remain unchanged.
 
 The benchmark scores the stored individual EN4 profiles on common finite
 EN4/GLORYS ocean support. Each profile is assigned to exactly one reconstruction
@@ -189,23 +201,34 @@ and location counts, depth MAE plots with standard-deviation bands, per-depth
 metric tables and up to four profile examples per field. Temperature, salinity
 and joint scenarios use the same evaluation machinery.
 
-`en4_archive_holdout_selection.json` beside the checkpoints records the audit
-file SHA-256, evidence label, QC flags, seed, budget, retained support, patch
-coordinates and exact held-out source-profile identities. W&B also receives
-the audit hash, selection seed and a date/location/profile table. Rank selections
-must agree, and resuming into an existing run cannot silently replace its cohort.
+`en4_archive_holdout_selection.json` and `en4_archive_test_selection.json`
+beside the checkpoints record exact target identities and assigned patch
+coordinates. The manifest records the source candidate-file hash, seed, and
+disjoint cohort sizes. W&B also receives the audit hash and target-profile
+selection. Rank selections must agree, and resuming into an existing run cannot
+silently replace its cohort.
 The display label is **Held-out EN4 — no historical archive candidate**: the
 audit indicates absence within its declared archive/time/distance search, not
 confirmed non-assimilation by GLORYS. This selected cohort is not a claim of
 uniform geographic or instrument coverage.
 
-`sample_count`, `batch_size`, `seed`, `holdout_fraction`, `min_input_profiles`
-(counted as distinct grid locations) and `max_profiles_to_plot` are configurable
-under `training.training.en4_archive_holdout`. The legacy `en4_candidate_eval`
+The EN4 `profile_split_path` points to the frozen manifest; the `validation`
+and `test` subsections select their respective cohorts and point to the
+materialized target-profile Parquets listed above, with SHA256 checks against
+accidental changes. The loader verifies each Parquet identity list against the
+manifest.
+The sections also specify samplers and step counts. `batch_size_per_rank`, `seed`,
+`min_input_profiles` (counted as distinct grid locations) and
+`max_profiles_to_plot` are configurable under
+`training.training.en4_archive_holdout`. Italian XBT uses the same profile file
+in both stages, with stage-specific `batch_size_per_rank` and DDPM settings
+under `training.training.italian_validation`. The legacy `en4_candidate_eval`
 callback must be disabled because it changes the shared validation dataset.
-Enabling the new benchmark adds at most 32 reconstruction patches per epoch with
-the defaults; it never reconstructs the entire validation set. It does not
-change or restart already-running jobs.
+`--skip-training` requires `model.resume_checkpoint` and runs only the configured
+EN4 and Italian test passes—no model validation loop or fitting. EN4 uses its
+separate frozen test targets; Italian reuses the identical fixed XBT cohort.
+EN4 uses DDIM-100 for validation and DDPM-1000 for testing; Italian uses its
+configured DDPM-1000 for both.
 
 ## Maintained presets
 

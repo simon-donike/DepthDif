@@ -344,9 +344,7 @@ training:  # optimizer, trainer, and logging
       screened_profiles_path: hpc_residual/italian/screened_profiles.parquet
       screened_profiles_sha256: e6ca86ff73e0f51dc5b7d7dbc8ff1367e23cc8905301cdbd2e1c843c2a4e1b63
       year: 2016
-      batch_size: 2
       seed: 20261103
-      ddpm_steps: 1000
       min_input_profiles: 0
       buffer_cells: 1
       max_time_delta_days: 3.5
@@ -354,6 +352,15 @@ training:  # optimizer, trainer, and logging
       temperature_kind: in_situ
       temperature_observation_operator: in_situ_to_potential_teos10
       reference_salinity_kind: practical
+      validation:
+        batch_size_per_rank: 2
+        sampler: ddpm
+        ddpm_steps: 1000
+      test:
+        enabled: true
+        batch_size_per_rank: 2
+        sampler: ddpm
+        ddpm_steps: 1000
     en4_candidate_eval:  # leakage-free EN4-versus-GLORYS validation monitor
       enabled: false  # Italian monitoring has independent conditioning holdouts
       candidate_profiles_path: instructions/en4_no_spatiotemporal_candidate_profiles.parquet  # external audit file
@@ -368,12 +375,24 @@ training:  # optimizer, trainer, and logging
     en4_archive_holdout:  # archive-screened EN4 cohort independent of GLORYS
       enabled: true  # enabled by default for training and checkpoint validation
       candidate_profiles_path: instructions/en4_no_spatiotemporal_candidate_profiles.parquet
-      sample_count: null  # evaluate every eligible held-out profile (no patch cap)
-      batch_size: 4  # inference patches per batch
+      profile_split_path: src/depth_recon/configs/evaluation/en4_2016_frozen_profile_split.json.gz
+      batch_size_per_rank: 16  # patches per GPU/rank
       seed: 7  # fixed held-out cohort
-      holdout_fraction: 0.2  # location-level conditioning holdout
-      min_input_profiles: 0  # retain sufficient conditioning locations
+      min_input_profiles: 0  # keep every non-target profile available as input
       max_profiles_to_plot: 4  # W&B profile examples
+      validation:
+        cohort: validation
+        target_profiles_path: instructions/en4_2016_validation_target_profiles.parquet
+        target_profiles_sha256: 4c723f2fbec9fbee7358484ec3a2dbc4a98bae9abab5f72b975f30260b5f93af
+        sampler: ddim
+        steps: 100
+      test:
+        enabled: true
+        cohort: test
+        target_profiles_path: instructions/en4_2016_test_target_profiles.parquet
+        target_profiles_sha256: f65d648080df225720728437749175f55a5397080870a385f0f0ffdc8dff5d24
+        sampler: ddpm
+        steps: 1000
     hard_region_eval:  # fixed difficult-area prediction-versus-GLORYS monitor
       enabled: true  # run as part of each Lightning validation epoch
       regions_path: src/depth_recon/configs/evaluation/hard_regions_2016.yaml  # named provisional polygons

@@ -27,13 +27,14 @@ from depth_recon.data.dataset_argo_geotiff_gridded import (
     ArgoGeoTIFFGriddedPatchDataset,
 )
 from depth_recon.utils.normalizations import temperature_normalize
+from depth_recon.utils.profile_validation import ProfileValidationCallback
 
 try:  # Lightning is optional when this module is used by offline tooling.
     import pytorch_lightning as pl
-except ImportError:  # pragma: no cover - exercised only in minimal environments
+except ImportError:  # pragma: no cover - minimal metric-only environments
 
     class _Callback:
-        """Small fallback allowing metric helpers to be imported without Lightning."""
+        """Fallback callback type for tooling without Lightning."""
 
     class pl:  # type: ignore[no-redef]
         Callback = _Callback
@@ -129,7 +130,8 @@ class ItalianValidationConfig:
     temperature_observation_operator: str | None = None
     reference_salinity_kind: str = "practical"
     year: int = 2016
-    batch_size: int = 2
+    batch_size_per_rank: int | None = None
+    batch_size: int | None = None
     min_input_profiles: int = 1
     max_time_delta_days: float = 3.5
     buffer_cells: int = 1
@@ -141,8 +143,21 @@ class ItalianValidationConfig:
 
     def __post_init__(self) -> None:
         """Validate batching and conditioning-support thresholds."""
-        if self.batch_size < 1:
-            raise ValueError("Italian validation batch_size must be positive.")
+        resolved_batch_size = (
+            self.batch_size_per_rank
+            if self.batch_size_per_rank is not None
+            else (self.batch_size if self.batch_size is not None else 2)
+        )
+        if (
+            self.batch_size is not None
+            and self.batch_size_per_rank is not None
+            and self.batch_size != self.batch_size_per_rank
+        ):
+            raise ValueError("batch_size and batch_size_per_rank disagree.")
+        if resolved_batch_size < 1:
+            raise ValueError("Italian validation batch_size_per_rank must be positive.")
+        object.__setattr__(self, "batch_size_per_rank", int(resolved_batch_size))
+        object.__setattr__(self, "batch_size", int(resolved_batch_size))
         if self.min_input_profiles < 0:
             raise ValueError("Italian min_input_profiles must be nonnegative.")
 
@@ -196,7 +211,9 @@ class ItalianValidationConfig:
                 raw.get("reference_salinity_kind", "practical")
             ),
             year=int(raw.get("year", 2016)),
-            batch_size=int(raw.get("batch_size", 2)),
+            batch_size_per_rank=int(
+                raw.get("batch_size_per_rank", raw.get("batch_size", 2))
+            ),
             min_input_profiles=int(raw.get("min_input_profiles", 1)),
             max_time_delta_days=float(raw.get("max_time_delta_days", 3.5)),
             buffer_cells=int(raw.get("buffer_cells", 1)),
@@ -735,7 +752,7 @@ def _prepare_cohort(
     )
 
 
-class ItalianValidationCallback(pl.Callback):
+class ItalianValidationCallback(ProfileValidationCallback):
     """Run fixed DDPM Italian validation once per real validation epoch."""
 
     def __init__(
@@ -743,6 +760,7 @@ class ItalianValidationCallback(pl.Callback):
         config: ItalianValidationConfig,
         evaluator: Callable[[Any, pd.DataFrame, int, int], pd.DataFrame] | None = None,
         output_dir: Path | None = None,
+        metric_prefix: str = "italian_validation",
     ) -> None:
         """Initialize a fixed external cohort evaluator for a training run."""
         super().__init__()
@@ -776,6 +794,7 @@ class ItalianValidationCallback(pl.Callback):
         self.patch_count = 0 if self.cohort is None else len(self.cohort.patch_indices)
         self.ema_evaluation_active = False
         self.output_dir = None if output_dir is None else Path(output_dir)
+        self.metric_prefix = str(metric_prefix).strip("/")
         # Object collectives must use CPU transport: an early rank entering an
         # NCCL object gather can occupy its GPU while another rank is still sampling.
         self._object_collective_group: Any | None = None
@@ -847,20 +866,6 @@ class ItalianValidationCallback(pl.Callback):
         return self._object_collective_group
 
     @staticmethod
-    def _rank_indices(length: int) -> list[int]:
-        """Shard explicit batches across ranks without sampler padding."""
-        if (
-            not torch.distributed.is_available()
-            or not torch.distributed.is_initialized()
-        ):
-            return list(range(length))
-        return list(
-            range(
-                torch.distributed.get_rank(), length, torch.distributed.get_world_size()
-            )
-        )
-
-    @staticmethod
     def _point_values(tensor: torch.Tensor, points: pd.DataFrame) -> np.ndarray:
         """Interpolate a physical patch tensor to raw profile depths."""
         values = tensor.detach().float().cpu().numpy()
@@ -901,9 +906,13 @@ class ItalianValidationCallback(pl.Callback):
         """Yield fixed-size masked batches with common-support reference columns."""
         if self.cohort is None:
             raise RuntimeError("No Italian cohort was prepared for tensor evaluation")
-        for start in range(0, len(self.cohort.patch_indices), self.config.batch_size):
-            global_batch_index = start // self.config.batch_size
-            indices = self.cohort.patch_indices[start : start + self.config.batch_size]
+        for start in range(
+            0, len(self.cohort.patch_indices), self.config.batch_size_per_rank
+        ):
+            global_batch_index = start // self.config.batch_size_per_rank
+            indices = self.cohort.patch_indices[
+                start : start + self.config.batch_size_per_rank
+            ]
             points = self.cohort.assignments.loc[
                 self.cohort.assignments.patch_index.isin(indices)
             ].copy()
@@ -965,14 +974,6 @@ class ItalianValidationCallback(pl.Callback):
                 yield global_batch_index, batch, points.loc[
                     finite_reference
                 ].reset_index(drop=True)
-
-    @staticmethod
-    def _model_device(model: Any) -> torch.device:
-        """Resolve the device used by the Lightning module without assumptions."""
-        try:
-            return next(model.parameters()).device
-        except (AttributeError, StopIteration):
-            return torch.device("cpu")
 
     def _evaluate_real_model(
         self, model: Any, trainer: Any, object_collective_group: Any | None
@@ -1051,12 +1052,12 @@ class ItalianValidationCallback(pl.Callback):
                 continue
             numeric = float(value)
             if np.isfinite(numeric):
-                payload[f"italian_validation/{name}"] = numeric
+                payload[f"{self.metric_prefix}/{name}"] = numeric
             else:
                 failures += 1
         if failures:
-            payload["italian_validation/metric_failure"] = 1.0
-            payload["italian_validation/nonfinite_metrics"] = float(failures)
+            payload[f"{self.metric_prefix}/metric_failure"] = 1.0
+            payload[f"{self.metric_prefix}/nonfinite_metrics"] = float(failures)
         rank_zero = (
             not torch.distributed.is_available()
             or not torch.distributed.is_initialized()
@@ -1099,7 +1100,7 @@ class ItalianValidationCallback(pl.Callback):
                 return int(value)
             return value
 
-        destination = Path(root) / "italian_validation"
+        destination = Path(root) / self.metric_prefix.replace("/", "_")
         destination.mkdir(parents=True, exist_ok=True)
         payload = {
             "epoch": int(epoch),
@@ -1227,6 +1228,53 @@ class ItalianValidationCallback(pl.Callback):
         self.last_evaluated_epoch = epoch
 
 
+class ItalianTestValidationCallback(ItalianValidationCallback):
+    """Repeat the fixed Italian cohort in Lightning's test stage."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, metric_prefix="test/italian_validation", **kwargs)
+
+    def state_dict(self) -> dict[str, Any]:
+        """Do not persist one-off test completion into resumable checkpoints."""
+        return {}
+
+    def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
+        """Allow the identical XBT test cohort to run on each explicit evaluation."""
+        self.last_evaluated_epoch = None
+
+    def on_validation_epoch_end(self, trainer: Any, pl_module: Any) -> None:
+        """Keep the one-off test cohort out of recurring validation."""
+
+    def _evaluate_with_configured_weights(self, trainer: Any, pl_module: Any) -> None:
+        """Use EMA weights for the final test pass when available."""
+        ema = next(
+            (
+                callback
+                for callback in getattr(trainer, "callbacks", ())
+                if callback.__class__.__name__ == "EMA"
+                and bool(getattr(callback, "evaluate_ema_weights_instead", False))
+                and bool(getattr(callback, "ema_initialized", False))
+            ),
+            None,
+        )
+        installed = ema is not None and not bool(
+            getattr(ema, "weights_are_applied", False)
+        )
+        if installed:
+            ema.apply_ema(pl_module)
+        try:
+            ItalianValidationCallback.on_validation_epoch_end(
+                self, trainer, pl_module
+            )
+        finally:
+            if installed:
+                ema.restore_original_weights(pl_module)
+
+    def on_test_epoch_end(self, trainer: Any, pl_module: Any) -> None:
+        """Evaluate the identical fixed Italian cohort in the test stage."""
+        self._evaluate_with_configured_weights(trainer, pl_module)
+
+
 def build_italian_validation_callback(
     config: Mapping[str, Any],
     evaluator: Callable[[Any, pd.DataFrame, int, int], pd.DataFrame] | None = None,
@@ -1234,7 +1282,8 @@ def build_italian_validation_callback(
     data_config: Mapping[str, Any] | None = None,
     training_config: Mapping[str, Any] | None = None,
     data_config_path: str | Path | None = None,
-) -> ItalianValidationCallback | None:
+    test_mode: bool = False,
+) -> ItalianValidationCallback | ItalianTestValidationCallback | None:
     """Build the callback from training config, returning ``None`` when disabled."""
     settings = training_config or config.get("training", config)
     if isinstance(settings, Mapping) and isinstance(settings.get("training"), Mapping):
@@ -1248,6 +1297,11 @@ def build_italian_validation_callback(
         raw = {**data_config, **raw}
     if data_config_path is not None:
         raw = {**raw, "data_config_path": str(data_config_path)}
-    return ItalianValidationCallback(
-        ItalianValidationConfig.from_mapping(raw), evaluator
+    stage_settings = raw.get("test" if test_mode else "validation", {})
+    if isinstance(stage_settings, Mapping):
+        raw = {**raw, **stage_settings}
+    callback_type = ItalianTestValidationCallback if test_mode else ItalianValidationCallback
+    callback_kwargs = {} if test_mode else {"metric_prefix": "italian_validation"}
+    return callback_type(
+        ItalianValidationConfig.from_mapping(raw), evaluator, **callback_kwargs
     )

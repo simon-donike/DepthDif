@@ -10,7 +10,6 @@ from typing import Any
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import pytorch_lightning as pl
 import torch
 from torch.utils.data import default_collate
 
@@ -19,6 +18,7 @@ from depth_recon.utils.en4_candidate_validation import (
     _profile_figure,
 )
 from depth_recon.utils.normalizations import salinity_normalize, temperature_normalize
+from depth_recon.utils.profile_validation import ProfileValidationCallback
 from depth_recon.utils.reconstruction_validation import _evaluation_rng
 from depth_recon.utils.validation_denoise import log_wandb_depth_errors
 from depth_recon.utils.italian_validation import score_italian_predictions
@@ -38,7 +38,7 @@ METRIC_DEPTH_BANDS_M = (
 )
 
 
-class EN4ArchiveHoldoutValidation(pl.Callback):
+class EN4ArchiveHoldoutValidation(ProfileValidationCallback):
     """Evaluate every eligible fixed EN4 holdout patch once per validation epoch."""
 
     def __init__(
@@ -49,22 +49,36 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
         audit_path: str | Path,
         output_dir: str | Path,
         sample_count: int | None = None,
-        batch_size: int = 4,
+        batch_size: int | None = None,
+        batch_size_per_rank: int | None = None,
         seed: int = 7,
         holdout_fraction: float = 0.2,
         min_input_profiles: int = 8,
         max_profiles_to_plot: int = 4,
+        target_profile_ids: set[str] | None = None,
+        metric_prefix: str = PREFIX,
+        ddim_num_timesteps: int = 100,
+        evaluation_sampler: str = "ddim",
+        evaluation_steps: int | None = None,
     ) -> None:
         """Keep audit provenance and defer patch loading until real validation."""
         super().__init__()
+        resolved_batch_size = (
+            batch_size_per_rank
+            if batch_size_per_rank is not None
+            else (4 if batch_size is None else batch_size)
+        )
+        if batch_size is not None and batch_size_per_rank is not None:
+            if int(batch_size) != int(batch_size_per_rank):
+                raise ValueError("batch_size and batch_size_per_rank disagree.")
         if (
             (sample_count is not None and sample_count < 1)
-            or batch_size < 1
+            or resolved_batch_size < 1
             or min_input_profiles < 0
             or seed < 0
         ):
             raise ValueError(
-                "Holdout sample_count (when set) and batch_size must be positive; "
+                "Holdout sample_count (when set) and batch_size_per_rank must be positive; "
                 "min_input_profiles must be nonnegative and seed must be "
                 "nonnegative."
             )
@@ -93,11 +107,29 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
             self.audit_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         self.output_dir = Path(output_dir)
         self.sample_count = None if sample_count is None else int(sample_count)
-        self.batch_size = int(batch_size)
+        self.batch_size_per_rank = int(resolved_batch_size)
+        self.batch_size = self.batch_size_per_rank  # compatibility for old callers
         self.seed = int(seed)
         self.holdout_fraction = float(holdout_fraction)
         self.min_input_profiles = int(min_input_profiles)
         self.max_profiles_to_plot = int(max_profiles_to_plot)
+        self.target_profile_ids = (
+            None if target_profile_ids is None else frozenset(target_profile_ids)
+        )
+        self.metric_prefix = str(metric_prefix).rstrip("/")
+        if int(ddim_num_timesteps) < 1:
+            raise ValueError("ddim_num_timesteps must be positive.")
+        self.ddim_num_timesteps = int(ddim_num_timesteps)
+        self.evaluation_sampler = str(evaluation_sampler).strip().lower()
+        if self.evaluation_sampler not in {"ddim", "ddpm"}:
+            raise ValueError("EN4 evaluation_sampler must be 'ddim' or 'ddpm'.")
+        self.evaluation_steps = int(
+            evaluation_steps
+            if evaluation_steps is not None
+            else (self.ddim_num_timesteps if self.evaluation_sampler == "ddim" else 1000)
+        )
+        if self.evaluation_steps < 1:
+            raise ValueError("EN4 evaluation_steps must be positive.")
         self.patch_indices: list[int] = []
         self.holdouts: set[tuple[int, int, int]] = set()
         self.assignments = pd.DataFrame()
@@ -116,6 +148,9 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
 
     def _select_patches(self, fields: tuple[str, ...]) -> None:
         """Draw patches across dates, preserving input support under global holdouts."""
+        if self.target_profile_ids is not None:
+            self._select_fixed_profiles(fields)
+            return
         rng = np.random.default_rng(self.seed)
         rows = self.dataset._rows.reset_index(drop=True)
         usable = np.zeros(len(self.candidates), dtype=bool)
@@ -246,7 +281,9 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
             "holdout_fraction": self.holdout_fraction,
             "requested_patch_count": self.sample_count,
             "selected_patch_count": len(self.patch_indices),
-            "batch_size": self.batch_size,
+            "batch_size_per_rank": self.batch_size_per_rank,
+            "evaluation_sampler": self.evaluation_sampler,
+            "evaluation_steps": self.evaluation_steps,
             "min_input_locations": self.min_input_profiles,
             "retained_input_locations_min": min(
                 len(v - self.holdouts) for v in observed_by_patch.values()
@@ -260,6 +297,142 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                 for i in self.patch_indices
             ],
             "heldout_locations": [list(key) for key in sorted(self.holdouts)],
+            "profiles": self.assignments.to_dict(orient="records"),
+        }
+
+    def _select_fixed_profiles(self, fields: tuple[str, ...]) -> None:
+        """Assign every frozen target profile to one patch without resampling."""
+        required = {"profile_source_file", "source_profile_idx"}
+        if not required.issubset(self.candidates.columns):
+            raise ValueError("Frozen EN4 targets require source profile identities.")
+        rows = self.dataset._rows.reset_index(drop=True)
+        candidates = self.candidates.copy()
+        candidates["profile_key"] = list(
+            zip(
+                candidates["profile_source_file"].astype(str),
+                candidates["source_profile_idx"].astype(int),
+            )
+        )
+        candidates = candidates.loc[
+            candidates["profile_key"].map(
+                lambda key: f"{key[0]}:{key[1]}" in self.target_profile_ids
+            )
+        ]
+        found = set(candidates["profile_key"].map(lambda key: f"{key[0]}:{key[1]}"))
+        missing = self.target_profile_ids - found
+        if missing:
+            raise ValueError(
+                f"{len(missing)} frozen EN4 targets are not eligible in the "
+                "configured profile store."
+            )
+
+        rng = np.random.default_rng(self.seed)
+        tile = int(self.dataset.tile_size)
+        pending = set(
+            zip(
+                candidates["date"].astype(int),
+                candidates["grid_row"].astype(int),
+                candidates["grid_col"].astype(int),
+            )
+        )
+        assignments: list[dict[str, Any]] = []
+        observed_by_patch: dict[int, set[tuple[int, int, int]]] = {}
+        date_values = sorted(set(rows["date"]) & set(candidates["date"]))
+        for date in rng.permutation(date_values):
+            patch_pool = rng.permutation(
+                rows.index[rows["date"].eq(date)].to_numpy()
+            ).tolist()
+            for index in patch_pool:
+                row = rows.iloc[index]
+                y0, x0 = int(row.grid_y0), int(row.grid_x0)
+                covered = candidates.loc[
+                    candidates["date"].eq(date)
+                    & candidates["grid_row"].between(y0, y0 + tile - 1)
+                    & candidates["grid_col"].between(x0, x0 + tile - 1)
+                ]
+                locations = [
+                    (
+                        int(item.date),
+                        int(item.grid_row),
+                        int(item.grid_col),
+                    )
+                    for item in covered.itertuples(index=False)
+                    if (
+                        int(item.date),
+                        int(item.grid_row),
+                        int(item.grid_col),
+                    )
+                    in pending
+                ]
+                if not locations:
+                    continue
+                sample = self.dataset[int(index)]
+                observed_mask = torch.zeros((tile, tile), dtype=torch.bool)
+                for field in fields:
+                    key = "x_salinity_valid_mask" if field == "salinity" else "x_valid_mask"
+                    observed_mask |= sample[key].bool().any(dim=0)
+                observed = {
+                    (int(date), y0 + int(y), x0 + int(x))
+                    for y, x in torch.nonzero(observed_mask).tolist()
+                }
+                target_locations = set(locations)
+                if len(observed - (self.holdouts | target_locations)) < self.min_input_profiles:
+                    continue
+                self.patch_indices.append(int(index))
+                observed_by_patch[int(index)] = observed
+                self.holdouts.update(target_locations)
+                pending.difference_update(target_locations)
+                for item in covered.to_dict(orient="records"):
+                    location = (
+                        int(item["date"]),
+                        int(item["grid_row"]),
+                        int(item["grid_col"]),
+                    )
+                    if location in target_locations:
+                        assignments.append(
+                            {
+                                **item,
+                                "patch_index": int(index),
+                                "local_row": location[1] - y0,
+                                "local_col": location[2] - x0,
+                            }
+                        )
+            if not pending:
+                break
+        if pending:
+            raise ValueError(
+                f"{len(pending)} frozen EN4 target locations are not covered by "
+                "eligible validation patches."
+            )
+        self.assignments = pd.DataFrame.from_records(assignments)
+        indices = self.assignments["profile_index"].to_numpy(dtype=np.int64)
+        store = self.dataset.argo_store
+        for field in fields:
+            values = getattr(store, f"load_{field}_profiles")(indices)
+            quality = store._quality_mask_for_variable(
+                "psal" if field == "salinity" else "temp", indices=indices
+            )
+            self.references[field] = np.where(quality, values, np.nan)
+        self.selection = {
+            "selection_mode": "frozen_profile_ids",
+            "target_profile_count": len(self.assignments),
+            "target_location_count": len(self.holdouts),
+            "target_profile_ids": sorted(self.target_profile_ids),
+            "selected_patch_count": len(self.patch_indices),
+            "batch_size_per_rank": self.batch_size_per_rank,
+            "min_input_locations": self.min_input_profiles,
+            "retained_input_locations_min": min(
+                len(observed - self.holdouts) for observed in observed_by_patch.values()
+            ),
+            "patches": [
+                {
+                    "index": index,
+                    **rows.loc[index, ["date", "grid_y0", "grid_x0"]]
+                    .astype(int)
+                    .to_dict(),
+                }
+                for index in self.patch_indices
+            ],
             "profiles": self.assignments.to_dict(orient="records"),
         }
 
@@ -454,7 +627,7 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                 logger=logger,
                 statistics=dict(zip(("Prediction", "GLORYS"), stats)),
                 depth_axis_m=self.depth_axis_m,
-                prefix=PREFIX,
+                prefix=self.metric_prefix,
                 image_key=f"{field}_absolute_error_by_depth",
                 error_label=f"Mean absolute error vs held-out EN4 ({unit})",
                 title=f"Held-out EN4 — no historical archive candidate: {field}",
@@ -472,7 +645,9 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                     figure.suptitle(
                         f"Held-out EN4 — no historical archive candidate: {field}"
                     )
-                    experiment.log({f"{PREFIX}/{field}_profiles": wandb.Image(figure)})
+                    experiment.log(
+                        {f"{self.metric_prefix}/{field}_profiles": wandb.Image(figure)}
+                    )
                 finally:
                     plt.close(figure)
         columns = [
@@ -485,12 +660,12 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
         ]
         experiment.log(
             {
-                f"{PREFIX}/selection": wandb.Table(
+                f"{self.metric_prefix}/selection": wandb.Table(
                     columns=columns, data=self.assignments[columns].values.tolist()
                 ),
-                f"{PREFIX}/audit_sha256": self.audit_sha256,
-                f"{PREFIX}/audit_status": AUDIT_STATUS,
-                f"{PREFIX}/seed": self.seed,
+                f"{self.metric_prefix}/audit_sha256": self.audit_sha256,
+                f"{self.metric_prefix}/audit_status": AUDIT_STATUS,
+                f"{self.metric_prefix}/seed": self.seed,
             }
         )
 
@@ -511,7 +686,12 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
         if trainer.is_global_zero:
             try:
                 self.output_dir.mkdir(parents=True, exist_ok=True)
-                path = self.output_dir / "en4_archive_holdout_selection.json"
+                selection_name = (
+                    "en4_archive_test_selection.json"
+                    if self.metric_prefix.startswith("test/")
+                    else "en4_archive_holdout_selection.json"
+                )
+                path = self.output_dir / selection_name
                 if path.exists() and path.read_text() != content:
                     raise ValueError(
                         "Existing EN4 holdout selection differs; use a new run directory."
@@ -558,31 +738,71 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
         }
         examples = {field: [] for field in fields}
         metric_rows = {field: [] for field in fields}
-        for batch_index, offset in enumerate(
-            range(0, len(self.patch_indices), self.batch_size)
+        previous_sampler = getattr(pl_module, "val_sampler", None)
+        previous_sampler_name = getattr(pl_module, "val_inference_sampler", None)
+        previous_ddim_steps = getattr(pl_module, "val_ddim_num_timesteps", None)
+        installed_evaluation_sampler = False
+        if (
+            callable(getattr(pl_module, "_build_validation_sampler", None))
+            and hasattr(pl_module, "val_ddim_num_timesteps")
+            and hasattr(getattr(pl_module, "model", None), "forward_process")
         ):
-            # Explicit global batch indices prevent DDP sampler padding or mismatched profiles.
-            if batch_index % trainer.world_size != trainer.global_rank:
-                continue
-            indices = self.patch_indices[offset : offset + self.batch_size]
-            with _evaluation_rng(pl_module.device, self.seed + batch_index):
-                batch = default_collate([self._masked_sample(i) for i in indices])
-                batch = pl_module.transfer_batch_to_device(batch, pl_module.device, 0)
-                batch["return_intermediates"] = False
-                with trainer.precision_plugin.forward_context():
-                    prediction = pl_module.predict_step(batch, batch_idx=batch_index)
-                self._consume_batch(
-                    batch,
-                    prediction,
-                    indices,
-                    fields,
-                    statistics,
-                    counts,
-                    examples,
-                    metric_rows,
-                    signed_statistics,
+            pl_module.val_inference_sampler = self.evaluation_sampler
+            if self.evaluation_sampler == "ddim":
+                pl_module.val_ddim_num_timesteps = self.evaluation_steps
+                pl_module.val_sampler = pl_module._build_validation_sampler(
+                    pl_module.model.forward_process.betas
                 )
-                del prediction, batch
+            else:
+                configured_sampler = getattr(
+                    getattr(pl_module, "model", None), "sampler", None
+                )
+                configured_steps = getattr(configured_sampler, "num_timesteps", None)
+                if (
+                    configured_steps is not None
+                    and int(configured_steps) != self.evaluation_steps
+                ):
+                    raise ValueError(
+                        "EN4 test DDPM step count does not match the model sampler."
+                    )
+                pl_module.val_sampler = None
+            installed_evaluation_sampler = True
+        try:
+            for batch_index, offset in enumerate(
+                range(0, len(self.patch_indices), self.batch_size_per_rank)
+            ):
+                # Explicit global batch indices prevent DDP sampler padding or mismatched profiles.
+                if batch_index % trainer.world_size != trainer.global_rank:
+                    continue
+                indices = self.patch_indices[
+                    offset : offset + self.batch_size_per_rank
+                ]
+                with _evaluation_rng(pl_module.device, self.seed + batch_index):
+                    batch = default_collate([self._masked_sample(i) for i in indices])
+                    batch = pl_module.transfer_batch_to_device(
+                        batch, pl_module.device, 0
+                    )
+                    batch["return_intermediates"] = False
+                    with trainer.precision_plugin.forward_context():
+                        prediction = pl_module.predict_step(batch, batch_idx=batch_index)
+                    self._consume_batch(
+                        batch,
+                        prediction,
+                        indices,
+                        fields,
+                        statistics,
+                        counts,
+                        examples,
+                        metric_rows,
+                        signed_statistics,
+                    )
+                    del prediction, batch
+        finally:
+            if installed_evaluation_sampler:
+                pl_module.val_sampler = previous_sampler
+                pl_module.val_inference_sampler = previous_sampler_name
+                if previous_ddim_steps is not None:
+                    pl_module.val_ddim_num_timesteps = previous_ddim_steps
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             gathered_rows = [None] * trainer.world_size
             torch.distributed.all_gather_object(gathered_rows, metric_rows)
@@ -595,11 +815,11 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                 for field in fields
             }
         metrics = {
-            f"{PREFIX}/patch_count": float(len(self.patch_indices)),
-            f"{PREFIX}/selected_profile_count": float(len(self.assignments)),
-            f"{PREFIX}/selected_location_count": float(len(self.holdouts)),
-            f"{PREFIX}/date_count": float(self.assignments["date"].nunique()),
-            f"{PREFIX}/ema_weights": float(
+            f"{self.metric_prefix}/patch_count": float(len(self.patch_indices)),
+            f"{self.metric_prefix}/selected_profile_count": float(len(self.assignments)),
+            f"{self.metric_prefix}/selected_location_count": float(len(self.holdouts)),
+            f"{self.metric_prefix}/date_count": float(self.assignments["date"].nunique()),
+            f"{self.metric_prefix}/ema_weights": float(
                 any(
                     bool(getattr(callback, "weights_are_applied", False))
                     for callback in getattr(trainer, "callbacks", [])
@@ -620,7 +840,7 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
             ):
                 squared, absolute, count = stats
                 supported = count > 0
-                prefix = f"{PREFIX}/{field}_{label}"
+                prefix = f"{self.metric_prefix}/{field}_{label}"
                 metrics[f"{prefix}_mae"] = (
                     absolute.sum() / count.sum().clamp_min(1)
                     if supported.any()
@@ -662,7 +882,7 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                         method_index, selected
                     ].sum()
                     metric_method = "model" if label == "prediction" else label
-                    group_prefix = f"{PREFIX}/{field}_{metric_method}/{group}"
+                    group_prefix = f"{self.metric_prefix}/{field}_{metric_method}/{group}"
                     metrics[f"{group_prefix}/mae"] = (
                         group_absolute / group_count.clamp_min(1)
                     )
@@ -673,15 +893,15 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                         group_signed / group_count.clamp_min(1)
                     )
                     metrics[f"{group_prefix}/count"] = group_count
-            reference_rmse = metrics[f"{PREFIX}/{field}_glorys_rmse"]
-            metrics[f"{PREFIX}/{field}_skill_vs_glorys"] = (
-                1 - metrics[f"{PREFIX}/{field}_prediction_rmse"] / reference_rmse
+            reference_rmse = metrics[f"{self.metric_prefix}/{field}_glorys_rmse"]
+            metrics[f"{self.metric_prefix}/{field}_skill_vs_glorys"] = (
+                1 - metrics[f"{self.metric_prefix}/{field}_prediction_rmse"] / reference_rmse
                 if reference_rmse > 0
                 else torch.tensor(float("nan"), device=pl_module.device)
             )
-            metrics[f"{PREFIX}/{field}_valid_values"] = statistics[field][0, 2].sum()
-            metrics[f"{PREFIX}/{field}_validated_profile_count"] = counts[field][0]
-            metrics[f"{PREFIX}/{field}_validated_location_count"] = counts[field][1]
+            metrics[f"{self.metric_prefix}/{field}_valid_values"] = statistics[field][0, 2].sum()
+            metrics[f"{self.metric_prefix}/{field}_validated_profile_count"] = counts[field][0]
+            metrics[f"{self.metric_prefix}/{field}_validated_location_count"] = counts[field][1]
             frame = pd.DataFrame(
                 metric_rows[field],
                 columns=[
@@ -709,11 +929,23 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
                     for group, values in groups.items():
                         for metric, value in values.items():
                             metrics[
-                                f"{PREFIX}/{field}_{method}/{group}/{metric}"
+                                f"{self.metric_prefix}/{field}_{method}/{group}/{metric}"
                             ] = float(value)
-        pl_module.log_dict(
-            metrics, on_step=False, on_epoch=True, sync_dist=False, batch_size=1
-        )
+        if self.metric_prefix.startswith("test/"):
+            if trainer.is_global_zero and getattr(trainer, "logger", None) is not None:
+                trainer.logger.log_metrics(
+                    {
+                        key: float(value.detach().cpu())
+                        if torch.is_tensor(value)
+                        else float(value)
+                        for key, value in metrics.items()
+                    },
+                    step=getattr(trainer, "global_step", None),
+                )
+        else:
+            pl_module.log_dict(
+                metrics, on_step=False, on_epoch=True, sync_dist=False, batch_size=1
+            )
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             # Only bounded examples cross ranks; dense reconstructions are discarded per batch.
             gathered = [None] * trainer.world_size
@@ -727,3 +959,47 @@ class EN4ArchiveHoldoutValidation(pl.Callback):
         if trainer.is_global_zero:
             self._log_figures(trainer, statistics, examples)
         self._last_epoch = epoch
+
+
+class EN4ArchiveTestValidation(EN4ArchiveHoldoutValidation):
+    """Run the independent frozen EN4 test cohort in Lightning's test stage."""
+
+    def on_validation_epoch_end(self, trainer, pl_module) -> None:
+        """Do not leak test metrics into recurring validation epochs."""
+
+    def state_dict(self) -> dict[str, Any]:
+        """Do not persist one-off test completion into resumable checkpoints."""
+        return {}
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Allow the configured test cohort to run for every explicit evaluation."""
+        self._last_epoch = None
+
+    def _evaluate_with_configured_weights(self, trainer, pl_module) -> None:
+        """Use EMA test weights when the configured callback has initialized them."""
+        ema = next(
+            (
+                callback
+                for callback in getattr(trainer, "callbacks", ())
+                if callback.__class__.__name__ == "EMA"
+                and bool(getattr(callback, "evaluate_ema_weights_instead", False))
+                and bool(getattr(callback, "ema_initialized", False))
+            ),
+            None,
+        )
+        installed = ema is not None and not bool(
+            getattr(ema, "weights_are_applied", False)
+        )
+        if installed:
+            ema.apply_ema(pl_module)
+        try:
+            EN4ArchiveHoldoutValidation.on_validation_epoch_end(
+                self, trainer, pl_module
+            )
+        finally:
+            if installed:
+                ema.restore_original_weights(pl_module)
+
+    def on_test_epoch_end(self, trainer, pl_module) -> None:
+        """Evaluate only the frozen test cohort after the test driver batch."""
+        self._evaluate_with_configured_weights(trainer, pl_module)

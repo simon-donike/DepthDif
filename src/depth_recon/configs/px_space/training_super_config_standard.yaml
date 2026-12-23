@@ -333,14 +333,26 @@ training:  # optimizer, trainer, and logging
       patch_batch_size: 8  # process all patches in bounded inference chunks
       image_depths_m: [0.0, 100.0, 500.0]  # full-patch reconstruction figure depths
     en4_archive_holdout:  # separate historical-archive EN4 holdout benchmark
-      enabled: false  # opt in; disable legacy en4_candidate_eval when enabling
+      enabled: true  # enabled by default; keep legacy en4_candidate_eval disabled
       candidate_profiles_path: instructions/en4_no_spatiotemporal_candidate_profiles.parquet
-      sample_count: 32  # fixed annual patch budget across all GPUs
-      batch_size: 4  # reconstruction patches per GPU batch
+      profile_split_path: src/depth_recon/configs/evaluation/en4_2016_frozen_profile_split.json.gz
+      batch_size_per_rank: 16  # reconstruction patches per GPU/rank
       seed: 7  # fixed patch, holdout and sampling seeds
-      holdout_fraction: 0.2  # candidate locations removed at every depth and field
-      min_input_profiles: 8  # minimum retained observed grid locations per patch
+      min_input_profiles: 0  # keep every non-target profile available as input
       max_profiles_to_plot: 4  # bounded examples; runs once per epoch
+      validation:
+        cohort: validation
+        target_profiles_path: instructions/en4_2016_validation_target_profiles.parquet
+        target_profiles_sha256: 4c723f2fbec9fbee7358484ec3a2dbc4a98bae9abab5f72b975f30260b5f93af
+        sampler: ddim
+        steps: 100
+      test:
+        enabled: true
+        cohort: test
+        target_profiles_path: instructions/en4_2016_test_target_profiles.parquet
+        target_profiles_sha256: f65d648080df225720728437749175f55a5397080870a385f0f0ffdc8dff5d24
+        sampler: ddpm
+        steps: 1000
     reconstruction_eval:  # best-checkpoint evaluation, independent of preview images
       sample_count: 128  # unique fixed patches globally, distributed across GPUs
       batch_size: 4  # inference batch size per GPU

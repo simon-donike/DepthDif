@@ -275,6 +275,30 @@ class TestEN4ArchiveHoldout(unittest.TestCase):
                     )
             self.assertFalse(dataset.heldout_argo_location_keys)
 
+    def test_frozen_profile_ids_are_assigned_without_fractional_resampling(self):
+        """Only manifest targets are scored; other locations remain conditioning."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dataset = _Dataset()
+            targets = {"en4_20160108.nc:0", "en4_20160408.nc:7"}
+            callback = self._callback(
+                Path(tmp),
+                dataset,
+                target_profile_ids=targets,
+                min_input_profiles=0,
+            )
+            callback._select_patches(("temperature",))
+            found = {
+                f"{row.profile_source_file}:{int(row.source_profile_idx)}"
+                for row in callback.assignments.itertuples(index=False)
+            }
+            self.assertEqual(found, targets)
+            self.assertEqual(callback.selection["selection_mode"], "frozen_profile_ids")
+            self.assertEqual(callback.selection["target_profile_count"], 2)
+            self.assertEqual(len(callback.holdouts), 2)
+            sample = callback._masked_sample(callback.patch_indices[0])
+            self.assertFalse(sample["x_valid_mask"][:, 1, 1].any())
+            self.assertTrue(sample["x_valid_mask"][:, 1, 2].all())
+
     def test_uncapped_selection_covers_all_available_patches(self):
         """The production-style no-cap setting must not stop at 32 or a small subset."""
         with tempfile.TemporaryDirectory() as tmp:

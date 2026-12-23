@@ -2372,6 +2372,12 @@ class PixelDiffusionConditional(pl.LightningModule):
         # model fill the rest of the x support.
         return (generated * (1.0 - keep_mask)) + (observed * keep_mask)
 
+    def test_step(
+        self, batch: dict[str, Any], batch_idx: int, dataloader_idx: int = 0
+    ) -> None:
+        """Provide a lightweight driver batch for callback-owned profile tests."""
+        return None
+
     @torch.no_grad()
     def predict_step(
         self, batch: dict[str, Any], batch_idx: int, dataloader_idx: int = 0
